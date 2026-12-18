@@ -26,6 +26,8 @@ export interface PolicyInput {
   memoryLimitBytes?: number
   /** 限制单文件最大写入字节数（默认 32MB，通过 prlimit --fsize 防止写爆磁盘） */
   maxFileSizeBytes?: number
+  /** 限制沙箱内最大进程/线程总数（默认 64，Cgroups v2 下通过 TasksMax 防 Fork 炸弹） */
+  maxProcesses?: number
   extraEnv?: Record<string, string>
 }
 
@@ -40,6 +42,7 @@ export interface SandboxPolicy {
   readonly maxCpuCores: number
   readonly memoryLimitBytes: number
   readonly maxFileSizeBytes: number
+  readonly maxProcesses: number
   readonly extraEnv?: Readonly<Record<string, string>>
   /**
    * 进程内工具（readFile / writeFile / editFile）统一调用的路径守卫。
@@ -156,6 +159,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const maxCpuCores = Math.min(hostCpus, Math.max(1, Math.floor(input.maxCpuCores ?? 1)))
   const memoryLimitBytes = Math.max(16 * 1024 * 1024, input.memoryLimitBytes ?? 512 * 1024 * 1024)
   const maxFileSizeBytes = Math.max(1024 * 1024, input.maxFileSizeBytes ?? 32 * 1024 * 1024)
+  const maxProcesses = Math.max(8, Math.floor(input.maxProcesses ?? 64))
   const extraEnv = input.extraEnv ? Object.freeze({ ...input.extraEnv }) : undefined
 
   const gitDir = join(workspaceDir, '.git')
@@ -199,6 +203,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     maxCpuCores,
     memoryLimitBytes,
     maxFileSizeBytes,
+    maxProcesses,
     extraEnv,
     assertPathAccess,
   })

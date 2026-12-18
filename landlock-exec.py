@@ -184,6 +184,9 @@ def main() -> None:
         print(f"[landlock-runner] 沙箱初始化失败: {exc}", file=sys.stderr)
         sys.exit(125)
 
+    # 清除仅用于外层 systemd-run 的通信环境变量，避免泄露宿主机运行时路径
+    os.environ.pop("XDG_RUNTIME_DIR", None)
+
     # 5. 原地变身成目标命令，手铐由内核强制继承
     try:
         os.execvp(cmd[0], cmd)

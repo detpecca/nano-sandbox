@@ -160,23 +160,63 @@ async function main() {
   console.log('  输出末尾预览:', spamRes.stdout.slice(-90))
 
   console.log('\n====================================================')
-  console.log('实验 7：硬件资源配额（CPU 核数=1、内存上限=128MB、单文件上限=2MB）')
+  console.log('实验 7：Cgroups v2 整组硬配额（Fork 炸弹 + 多进程内存叠加炸弹 + CPU + 单文件）')
   console.log('====================================================')
   const quotaSandbox = createSandbox({
     workspaceDir: repoDir,
     maxCpuCores: 1,
-    memoryLimitBytes: 128 * 1024 * 1024,
-    maxFileSizeBytes: 2 * 1024 * 1024,
+    memoryLimitBytes: 64 * 1024 * 1024, // 整棵进程树总物理内存硬封顶 64MB
+    maxProcesses: 16,                   // 整棵进程树最多 16 个进程（防 Fork 炸弹）
+    maxFileSizeBytes: 2 * 1024 * 1024,  // 单文件最多写 2MB
+  })
+  console.log('  当前自动探测配额后端:', quotaSandbox.quotaBackend)
+
+  const cpuRes = await quotaSandbox.exec('sh', [
+    '-c',
+    'echo "可用核数=$(nproc), 绑定列表=$(grep Cpus_allowed_list /proc/self/status | awk \'{print $2}\'), XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"',
+  ])
+  console.log('  1) CPU 配额 & 宿主机环境变量擦除:', cpuRes.stdout)
+
+  const forkBoom = await quotaSandbox.exec('sh', [
+    '-c',
+    'i=0; while [ $i -lt 30 ]; do sleep 5 & i=$((i+1)); done; wait',
+  ])
+  console.log('  2) Fork 炸弹(限 16 进程，试图开 30 个):', {
+    status: forkBoom.status,
+    exitCode: forkBoom.exitCode,
+    stderr: forkBoom.stderr.split('\n')[0],
   })
 
-  const cpuRes = await quotaSandbox.exec('sh', ['-c', 'echo "可用核数=$(nproc), 绑定列表=$(grep Cpus_allowed_list /proc/self/status | awk \'{print $2}\')"'])
-  console.log('  1) CPU 核数配额验证:', cpuRes.stdout)
-
-  const memBoom = await quotaSandbox.exec('python3', ['-c', 'bytearray(200 * 1024 * 1024); print("escaped")'])
-  console.log('  2) 内存炸弹(试图吃 200MB):', { status: memBoom.status, exitCode: memBoom.exitCode, lastErrLine: memBoom.stderr.split('\n').at(-1) })
+  const multiProcMemBoom = await quotaSandbox.exec('python3', [
+    '-c',
+    [
+      'import os, time',
+      'pids = []',
+      'for _ in range(4):',
+      '  p = os.fork()',
+      '  if p == 0:',
+      '    buf = bytearray(30 * 1024 * 1024)',
+      '    for j in range(0, len(buf), 4096): buf[j] = 1',
+      '    time.sleep(2)',
+      '    os._exit(0)',
+      '  pids.append(p)',
+      'for p in pids: os.waitpid(p, 0)',
+      'print("escaped")',
+    ].join('\n'),
+  ])
+  console.log('  3) 多进程内存叠加炸弹(单进程30MB×4=120MB > 整桌64MB):', {
+    status: multiProcMemBoom.status,
+    exitCode: multiProcMemBoom.exitCode,
+    signal: multiProcMemBoom.signal,
+    stdout: multiProcMemBoom.stdout,
+  })
 
   const fileBoom = await quotaSandbox.exec('sh', ['-c', 'dd if=/dev/zero of=./big.bin bs=1M count=5 2>&1'])
-  console.log('  3) 磁盘单文件炸弹(试图写 5MB):', { status: fileBoom.status, exitCode: fileBoom.exitCode, output: fileBoom.stdout || fileBoom.stderr })
+  console.log('  4) 磁盘单文件炸弹(试图写 5MB):', {
+    status: fileBoom.status,
+    exitCode: fileBoom.exitCode,
+    output: fileBoom.stdout || fileBoom.stderr,
+  })
 }
 
 main()

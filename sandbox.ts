@@ -13,10 +13,13 @@ import { createPolicy } from './policy.ts'
 import type { PolicyInput, SandboxPolicy } from './policy.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
+export type QuotaBackend = 'cgroup-v2' | 'rlimit'
 export type ExecStatus = 'ok' | 'command_failed' | 'timeout' | 'sandbox_failed'
 
 export interface SandboxOptions extends PolicyInput {
   backend?: 'auto' | SandboxBackend
+  /** 硬件配额后端：默认 auto（优先 systemd-run Cgroups v2，不可用时自动降级 rlimit） */
+  quotaBackend?: 'auto' | QuotaBackend
   /**
    * Fail-Closed 保护开关（默认 false）：
    * 只有显式设为 true 时，才允许在内核隔离不可用时降级到无隔离的 plain 模式。
@@ -29,6 +32,7 @@ export interface SandboxOptions extends PolicyInput {
 export interface ExecResult {
   status: ExecStatus
   backend: SandboxBackend
+  quotaBackend: QuotaBackend
   exitCode: number | null
   signal: NodeJS.Signals | null
   stdout: string
@@ -43,6 +47,7 @@ export interface ExecResult {
 export interface Sandbox {
   readonly policy: SandboxPolicy
   readonly backend: SandboxBackend
+  readonly quotaBackend: QuotaBackend
   /** 通道 1：在内核隔离沙箱中执行外部命令（bwrap / Landlock / plain） */
   exec(command: string, args?: string[]): Promise<ExecResult>
   /** 通道 2：进程内受控文件工具，与 exec 共享同一份 SandboxPolicy */
@@ -56,6 +61,7 @@ interface Invocation {
   argv: string[]
   tmpDir: string
   cwd?: string
+  hostEnv?: Record<string, string>
   cleanup: () => void
 }
 
@@ -79,13 +85,13 @@ const LANDLOCK_HELPER = resolve(CURRENT_DIR, 'landlock-exec.py')
 const RUNNER_FAILURE_RULES: readonly RunnerFailureRule[] = [
   {
     backend: 'bwrap',
-    // bwrap: execvp ... 是业务命令不存在（业务失败）；其他 bwrap: 报错才是沙箱自身故障
-    pattern: /^(?:bwrap:\s+(?!execvp\b)|(?:prlimit|taskset):).+/im,
+    // bwrap: execvp ... 是业务命令不存在（业务失败）；其他 bwrap/prlimit/taskset/systemd-run 报错才是沙箱自身故障
+    pattern: /^(?:bwrap:\s+(?!execvp\b)|(?:prlimit|taskset|systemd-run):|Failed to connect to bus).+/im,
     reason: 'bwrap 沙箱运行时初始化失败（可能是 User Namespace、挂载或配额受限）',
   },
   {
     backend: 'landlock',
-    pattern: /\[landlock-runner\]|landlock_(create_ruleset|add_rule|restrict_self)|prctl\(NO_NEW_PRIVS\)|^(?:prlimit|taskset):/im,
+    pattern: /\[landlock-runner\]|landlock_(create_ruleset|add_rule|restrict_self)|prctl\(NO_NEW_PRIVS\)|^(?:(?:prlimit|taskset|systemd-run):|Failed to connect to bus)/im,
     reason: 'Landlock 沙箱加锁失败（可能是内核不支持或目录所在文件系统不兼容）',
   },
 ]
@@ -219,6 +225,8 @@ function buildBwrapInvocation(
     '--chdir', '/workspace',
     '--unshare-all',
     '--die-with-parent',
+    // 擦除可能传给外层 systemd-run 的宿主机运行时目录变量，防止泄露进沙箱
+    '--unsetenv', 'XDG_RUNTIME_DIR',
   )
 
   if (policy.network) {
@@ -276,12 +284,73 @@ function buildLandlockInvocation(
 }
 
 // ==========================================
-// 积木 2.5：硬件资源配额包装（无需 root：CPU 核数 + 内存上限 + CPU 时间 + 单文件大小）
+// 积木 2.5：硬件资源配额包装（优先无特权 Cgroups v2，自动降级 taskset + prlimit）
 // ==========================================
-function wrapWithResourceLimits(inv: Invocation, policy: SandboxPolicy): Invocation {
+function getUserRuntimeDir(): string | undefined {
+  if (process.env.XDG_RUNTIME_DIR) return process.env.XDG_RUNTIME_DIR
+  if (typeof process.getuid === 'function') {
+    const candidate = `/run/user/${process.getuid()}`
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function detectQuotaBackend(): QuotaBackend {
+  const runtimeDir = getUserRuntimeDir()
+  if (!runtimeDir) return 'rlimit'
+
+  const probe = spawnSync(
+    'systemd-run',
+    [
+      '--user', '--scope', '--quiet',
+      '-p', 'MemoryMax=64M',
+      '-p', 'TasksMax=16',
+      '--', '/usr/bin/true',
+    ],
+    {
+      env: { PATH: '/usr/local/bin:/usr/bin:/bin', XDG_RUNTIME_DIR: runtimeDir },
+      stdio: 'ignore',
+      timeout: 2000,
+    },
+  )
+  return probe.status === 0 ? 'cgroup-v2' : 'rlimit'
+}
+
+function wrapWithResourceLimits(
+  inv: Invocation,
+  policy: SandboxPolicy,
+  quotaBackend: QuotaBackend,
+): Invocation {
   const cpuList = policy.maxCpuCores === 1 ? '0' : `0-${policy.maxCpuCores - 1}`
   const cpuTimeSec = Math.max(1, Math.ceil(policy.timeoutMs / 1000) * policy.maxCpuCores)
 
+  if (quotaBackend === 'cgroup-v2') {
+    const runtimeDir = getUserRuntimeDir()
+    // Cgroups v2 负责整棵进程树总物理内存(MemoryMax)、总进程数防 Fork 炸弹(TasksMax)、CPU 算力(CPUQuota)
+    // 同时叠加 taskset + prlimit --fsize/--cpu 限制单文件大小与可用核心列表
+    return {
+      ...inv,
+      bin: 'systemd-run',
+      argv: [
+        '--user', '--scope', '--quiet',
+        '-p', `MemoryMax=${policy.memoryLimitBytes}`,
+        '-p', 'MemorySwapMax=0',
+        '-p', `CPUQuota=${policy.maxCpuCores * 100}%`,
+        '-p', `TasksMax=${policy.maxProcesses}`,
+        '--',
+        'taskset', '-c', cpuList,
+        'prlimit',
+        `--cpu=${cpuTimeSec}`,
+        `--fsize=${policy.maxFileSizeBytes}`,
+        '--',
+        inv.bin,
+        ...inv.argv,
+      ],
+      hostEnv: runtimeDir ? { XDG_RUNTIME_DIR: runtimeDir } : undefined,
+    }
+  }
+
+  // 无 systemd 降级方案：taskset + prlimit 单进程硬限额
   return {
     ...inv,
     bin: 'taskset',
@@ -306,6 +375,7 @@ function runStartupProbe(
   backend: 'bwrap' | 'landlock',
   policy: SandboxPolicy,
   bwrapBin: string,
+  quotaBackend: QuotaBackend,
 ): ProbeResult {
   if (backend === 'landlock' && !existsSync(LANDLOCK_HELPER)) {
     return { ok: false, reason: `缺少 Landlock 启动器: ${LANDLOCK_HELPER}` }
@@ -315,11 +385,11 @@ function runStartupProbe(
     backend === 'bwrap'
       ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin)
       : buildLandlockInvocation('/usr/bin/true', [], policy, false)
-  const inv = wrapWithResourceLimits(rawInv, policy)
+  const inv = wrapWithResourceLimits(rawInv, policy, quotaBackend)
 
   try {
     const res = spawnSync(inv.bin, inv.argv, {
-      env: buildSafeEnv(inv.tmpDir, policy.extraEnv),
+      env: { ...buildSafeEnv(inv.tmpDir, policy.extraEnv), ...inv.hostEnv },
       encoding: 'utf-8',
       timeout: 2000,
     })
@@ -342,6 +412,7 @@ function selectBackendFailClosed(
   policy: SandboxPolicy,
   allowUnsafePlain: boolean,
   bwrapBin: string,
+  quotaBackend: QuotaBackend,
 ): SandboxBackend {
   if (requested === 'plain') {
     if (!allowUnsafePlain) {
@@ -353,7 +424,7 @@ function selectBackendFailClosed(
   }
 
   if (requested === 'bwrap' || requested === 'landlock') {
-    const probe = runStartupProbe(requested, policy, bwrapBin)
+    const probe = runStartupProbe(requested, policy, bwrapBin, quotaBackend)
     if (!probe.ok) {
       throw new Error(`Fail-Closed 拦截：指定的 ${requested} 后端启动探针未通过 (${probe.reason})`)
     }
@@ -361,10 +432,10 @@ function selectBackendFailClosed(
   }
 
   // auto 模式：严格按 Tier 1 (bwrap) -> Tier 2 (landlock) 探针探测
-  const bwrapProbe = runStartupProbe('bwrap', policy, bwrapBin)
+  const bwrapProbe = runStartupProbe('bwrap', policy, bwrapBin, quotaBackend)
   if (bwrapProbe.ok) return 'bwrap'
 
-  const landlockProbe = runStartupProbe('landlock', policy, bwrapBin)
+  const landlockProbe = runStartupProbe('landlock', policy, bwrapBin, quotaBackend)
   if (landlockProbe.ok) return 'landlock'
 
   if (allowUnsafePlain) {
@@ -387,9 +458,13 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   const bwrapBin = options.bwrapBin ?? 'bwrap'
   const allowUnsafePlain = options.allowUnsafePlain ?? false
   const requested = options.backend ?? 'auto'
+  const quotaBackend: QuotaBackend =
+    options.quotaBackend && options.quotaBackend !== 'auto'
+      ? options.quotaBackend
+      : detectQuotaBackend()
 
   // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动
-  const backend = selectBackendFailClosed(requested, policy, allowUnsafePlain, bwrapBin)
+  const backend = selectBackendFailClosed(requested, policy, allowUnsafePlain, bwrapBin, quotaBackend)
 
   function exec(command: string, args: string[] = []): Promise<ExecResult> {
     let rawInvocation: Invocation
@@ -408,8 +483,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       }
     }
 
-    // 统一在最外层套上硬件资源配额（CPU 核数 + 虚拟内存上限 + CPU 时间 + 单文件上限）
-    const invocation = wrapWithResourceLimits(rawInvocation, policy)
+    // 统一在最外层套上硬件资源配额（优先 Cgroups v2 整组配额，无 systemd 时降级 rlimit）
+    const invocation = wrapWithResourceLimits(rawInvocation, policy, quotaBackend)
 
     return new Promise((resolvePromise) => {
       const stdoutCollector = createBoundedCollector(policy.maxOutputBytes)
@@ -433,7 +508,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       }
 
       const child = spawn(invocation.bin, invocation.argv, {
-        env: buildSafeEnv(invocation.tmpDir, policy.extraEnv),
+        env: { ...buildSafeEnv(invocation.tmpDir, policy.extraEnv), ...invocation.hostEnv },
         cwd: invocation.cwd,
         detached: true,
       })
@@ -445,6 +520,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           finish({
             status: 'command_failed',
             backend,
+            quotaBackend,
             exitCode: null,
             signal: null,
             stdout: out.text,
@@ -459,6 +535,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         finish({
           status: 'sandbox_failed',
           backend,
+          quotaBackend,
           exitCode: null,
           signal: null,
           stdout: out.text,
@@ -486,6 +563,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           finish({
             status: 'timeout',
             backend,
+            quotaBackend,
             exitCode: code,
             signal,
             stdout: out.text,
@@ -502,6 +580,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           finish({
             status: 'sandbox_failed',
             backend,
+            quotaBackend,
             exitCode: code,
             signal,
             stdout: out.text,
@@ -517,6 +596,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         finish({
           status: code === 0 ? 'ok' : 'command_failed',
           backend,
+          quotaBackend,
           exitCode: code,
           signal,
           stdout: out.text,
@@ -552,6 +632,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   return {
     policy,
     backend,
+    quotaBackend,
     exec,
     readFile,
     writeFile,
