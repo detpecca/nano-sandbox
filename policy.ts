@@ -1,0 +1,183 @@
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+
+export type AccessMode = 'read' | 'write'
+
+export interface PolicyInput {
+  workspaceDir?: string
+  readOnly?: boolean
+  protectGit?: boolean
+  network?: boolean
+  tmpfsSizeBytes?: number
+  timeoutMs?: number
+  extraEnv?: Record<string, string>
+}
+
+export interface SandboxPolicy {
+  readonly workspaceDir: string
+  readonly readOnly: boolean
+  readonly protectGit: boolean
+  readonly network: boolean
+  readonly tmpfsSizeBytes: number
+  readonly timeoutMs: number
+  readonly extraEnv?: Readonly<Record<string, string>>
+  /**
+   * 进程内工具（readFile / writeFile / editFile）统一调用的路径守卫。
+   * 返回校验通过后的真实物理路径；越界或违背策略时直接抛错。
+   */
+  assertPathAccess(targetPath: string, mode: AccessMode): string
+}
+
+const FORBIDDEN_SYSTEM_PREFIXES = [
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/etc',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/root',
+]
+
+/** 判断 target 是否等于 base 或位于 base 目录内部（比 startsWith 更严谨） */
+function isPathInside(target: string, base: string): boolean {
+  const rel = relative(base, target)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** 工作区路径真实化 + 防软链接越界到系统/敏感目录 */
+function prepareSafeWorkspace(inputDir: string): string {
+  const resolved = resolve(inputDir)
+  if (!existsSync(resolved)) {
+    mkdirSync(resolved, { recursive: true })
+  }
+
+  const realPath = realpathSync(resolved)
+  if (!statSync(realPath).isDirectory()) {
+    throw new Error(`工作区必须是目录: ${realPath}`)
+  }
+
+  if (
+    realPath === '/' ||
+    FORBIDDEN_SYSTEM_PREFIXES.some((p) => isPathInside(realPath, p))
+  ) {
+    throw new Error(`安全拦截：禁止将系统敏感路径作为工作区挂载 (${inputDir} -> ${realPath})`)
+  }
+
+  const home = process.env.HOME && existsSync(process.env.HOME)
+    ? realpathSync(process.env.HOME)
+    : null
+  if (home) {
+    const sensitiveHomeDirs = ['.ssh', '.aws', '.gnupg', '.kube'].map((d) => join(home, d))
+    if (
+      realPath === home ||
+      sensitiveHomeDirs.some((d) => isPathInside(realPath, d))
+    ) {
+      throw new Error(`安全拦截：禁止将用户敏感目录作为工作区挂载 (${inputDir} -> ${realPath})`)
+    }
+  }
+
+  return realPath
+}
+
+/**
+ * 解析任意目标路径（包括尚不存在的新文件、以及悬空软链接）最终会落到的真实物理路径。
+ * 原理：自底向上找最近存在的路径节点；若遇到软链接（哪怕目标还不存在），也顺着链接继续解析。
+ */
+function resolveTargetRealPath(absPath: string, depth = 0): string {
+  if (depth > 16) {
+    throw new Error(`安全拦截：软链接嵌套过深，疑似循环链接 (${absPath})`)
+  }
+
+  // 1. 路径本身（或软链接目标）真实存在，直接交给内核 realpath 解析
+  if (existsSync(absPath)) {
+    return realpathSync(absPath)
+  }
+
+  // 2. 处理“悬空软链接”攻击：链接本身存在，但指向一个尚不存在的外部文件（如 /home/user/Desktop/pwn.txt）
+  try {
+    const st = lstatSync(absPath)
+    if (st.isSymbolicLink()) {
+      const linkTarget = readlinkSync(absPath)
+      const nextPath = resolve(dirname(absPath), linkTarget)
+      return resolveTargetRealPath(nextPath, depth + 1)
+    }
+  } catch {
+    // 路径确实不存在，继续向上找最近已存在的祖先目录
+  }
+
+  // 3. 向上回溯找到最近存在的祖先目录，真实化后再拼回尚未创建的子路径
+  const parent = dirname(absPath)
+  if (parent === absPath) {
+    return absPath
+  }
+  const realParent = resolveTargetRealPath(parent, depth)
+  const leaf = absPath.slice(parent === '/' ? 1 : parent.length + 1)
+  return join(realParent, leaf)
+}
+
+/**
+ * 创建单一事实来源（Single Source of Truth）策略对象。
+ * 无论是 bash 沙箱（bwrap / Landlock）还是进程内文件工具（readFile / writeFile / editFile），
+ * 全部共享这份策略，杜绝“bash 拦住了但 writeFile 穿了”的策略割裂漏洞。
+ */
+export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
+  const workspaceDir = prepareSafeWorkspace(input.workspaceDir ?? './workspace')
+  const readOnly = input.readOnly ?? false
+  const protectGit = input.protectGit ?? true
+  const network = input.network ?? false
+  const tmpfsSizeBytes = input.tmpfsSizeBytes ?? 64 * 1024 * 1024
+  const timeoutMs = input.timeoutMs ?? 3000
+  const extraEnv = input.extraEnv ? Object.freeze({ ...input.extraEnv }) : undefined
+
+  const gitDir = join(workspaceDir, '.git')
+
+  function assertPathAccess(targetPath: string, mode: AccessMode): string {
+    // 相对路径一律基于 workspaceDir 解析，而不是基于宿主机 process.cwd()
+    const absPath = isAbsolute(targetPath)
+      ? resolve(targetPath)
+      : resolve(workspaceDir, targetPath)
+
+    const realTarget = resolveTargetRealPath(absPath)
+
+    // 铁律 1：禁止越出工作区（同时拦截 ../ 穿越、目录软链逃逸、悬空文件软链逃逸）
+    if (!isPathInside(realTarget, workspaceDir)) {
+      throw new Error(
+        `安全拦截 [${mode}]：路径越出工作区 (${targetPath} -> ${realTarget})`,
+      )
+    }
+
+    // 铁律 2：只读模式下禁止一切写操作
+    if (mode === 'write' && readOnly) {
+      throw new Error(`安全拦截 [write]：当前沙箱处于 readOnly 只读模式 (${targetPath})`)
+    }
+
+    // 铁律 3：开启 protectGit 时禁止写入或篡改 .git 目录内任何内容
+    if (mode === 'write' && protectGit && isPathInside(realTarget, gitDir)) {
+      throw new Error(`安全拦截 [write]：.git 目录受只读保护，禁止修改 (${targetPath})`)
+    }
+
+    return realTarget
+  }
+
+  return Object.freeze({
+    workspaceDir,
+    readOnly,
+    protectGit,
+    network,
+    tmpfsSizeBytes,
+    timeoutMs,
+    extraEnv,
+    assertPathAccess,
+  })
+}
