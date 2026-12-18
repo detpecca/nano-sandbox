@@ -1,0 +1,7 @@
+# 本地实验工作区
+workspace/
+
+# Node / 临时文件
+node_modules/
+*.log
+.DS_Store
