@@ -17,6 +17,8 @@ type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
 interface RunOptions {
   backend?: 'auto' | SandboxBackend
   workspaceDir?: string
+  readOnly?: boolean
+  protectGit?: boolean
   timeoutMs?: number
   network?: boolean
   tmpfsSizeBytes?: number
@@ -159,6 +161,8 @@ function buildBwrapInvocation(
   command: string,
   args: string[],
   workspaceDir: string,
+  readOnly: boolean,
+  protectGit: boolean,
   network: boolean,
   tmpfsSizeBytes: number,
 ) {
@@ -174,11 +178,24 @@ function buildBwrapInvocation(
     '--proc', '/proc',
     '--size', String(tmpfsSizeBytes),
     '--tmpfs', '/tmp',
-    '--bind', workspaceDir, '/workspace',
+    // 工作区支持只读模式（查代码/审计）或可写模式（开发/修改）
+    readOnly ? '--ro-bind' : '--bind', workspaceDir, '/workspace',
+  ]
+
+  // 即使工作区可写，也通过“嵌套只读挂载”把 .git 锁死：
+  // 1) 内部文件只读（EROFS）  2) .git 本身作为挂载点无法被 rm/mv（EBUSY）
+  if (!readOnly && protectGit) {
+    const gitPath = resolve(workspaceDir, '.git')
+    if (existsSync(gitPath)) {
+      bwrapArgs.push('--ro-bind', gitPath, '/workspace/.git')
+    }
+  }
+
+  bwrapArgs.push(
     '--chdir', '/workspace',
     '--unshare-all',
     '--die-with-parent',
-  ]
+  )
 
   if (network) {
     bwrapArgs.push(
@@ -199,10 +216,18 @@ function buildLandlockInvocation(
   command: string,
   args: string[],
   workspaceDir: string,
+  readOnly: boolean,
+  protectGit: boolean,
 ) {
   // Landlock 不能改挂载表（没法挂 tmpfs 到 /tmp），
   // 所以给本次执行建一个专属草稿目录，退出后自动销毁
   const scratchDir = mkdtempSync('/tmp/nano-sandbox-')
+
+  // 说明：Linux Landlock 是纯白名单叠加模型（不支持对已放行的父目录做子目录 deny 扣减），
+  // 因此在可写模式下无法单独撤销 .git 的写权限；但 readOnly 模式下整个工作区（含 .git）都是只读的。
+  if (!readOnly && protectGit && existsSync(resolve(workspaceDir, '.git'))) {
+    console.warn('[nano-sandbox] 提示：Landlock 不支持对可写父目录的子目录(.git)单独降为只读；如需保护 .git 请使用 bwrap 或 readOnly 模式')
+  }
 
   const llArgs: string[] = [
     LANDLOCK_HELPER,
@@ -210,8 +235,9 @@ function buildLandlockInvocation(
     '--ro', '/usr',
     '--ro', '/etc/ld.so.cache',
     '--ro', '/etc/alternatives',
-    // 可写放行：仅限工作区、本次专属草稿目录、/dev/null
-    '--rw', workspaceDir,
+    // 工作区：支持 readOnly (--ro) 或可写 (--rw)
+    readOnly ? '--ro' : '--rw', workspaceDir,
+    // 可写放行：本次专属草稿目录、/dev/null
     '--rw', scratchDir,
     '--rw', '/dev/null',
     '--chdir', workspaceDir,
@@ -237,6 +263,8 @@ function runInSandbox(
   const {
     backend: requested = 'auto',
     workspaceDir: rawWorkspaceDir = './workspace',
+    readOnly = false,
+    protectGit = true,
     timeoutMs = 3000,
     network = false,
     tmpfsSizeBytes = 64 * 1024 * 1024,
@@ -250,9 +278,17 @@ function runInSandbox(
 
   let invocation: { bin: string; argv: string[]; tmpDir: string; cleanup: () => void; cwd?: string }
   if (backend === 'bwrap') {
-    invocation = buildBwrapInvocation(command, args, workspaceDir, network, tmpfsSizeBytes)
+    invocation = buildBwrapInvocation(
+      command,
+      args,
+      workspaceDir,
+      readOnly,
+      protectGit,
+      network,
+      tmpfsSizeBytes,
+    )
   } else if (backend === 'landlock') {
-    invocation = buildLandlockInvocation(command, args, workspaceDir)
+    invocation = buildLandlockInvocation(command, args, workspaceDir, readOnly, protectGit)
   } else {
     console.warn('[nano-sandbox] 警告：bwrap 和 Landlock 均不可用，已降级为 plain 模式（无文件系统隔离）')
     invocation = { bin: command, argv: args, tmpDir: '/tmp', cwd: workspaceDir, cleanup: () => {} }
@@ -346,6 +382,48 @@ async function main() {
   } finally {
     rmSync(evilLink, { force: true })
   }
+
+  // 准备一个带 .git 目录的模拟项目，用来测 readOnly 和 protectGit
+  const repoDir = '/tmp/nano-sandbox-git-repo'
+  rmSync(repoDir, { recursive: true, force: true })
+  mkdirSync(`${repoDir}/.git`, { recursive: true })
+  spawnSync('sh', ['-c', `echo "console.log('v1')" > ${repoDir}/app.ts && echo "ref: refs/heads/main" > ${repoDir}/.git/HEAD`])
+
+  console.log('\n=== 实验 4：readOnly 只读模式（查代码专用：bwrap & Landlock 双测） ===')
+  console.log('4a) bwrap readOnly:', await runInSandbox('sh', ['-c', [
+    'cat app.ts',
+    'echo "hack" >> app.ts 2>&1 || true',
+    'echo "草稿纸仍可写" > "$TMPDIR/note.txt" && cat "$TMPDIR/note.txt"',
+  ].join('\n')], {
+    backend: 'bwrap',
+    workspaceDir: repoDir,
+    readOnly: true,
+  }))
+
+  console.log('4b) landlock readOnly:', await runInSandbox('sh', ['-c', [
+    'cat app.ts',
+    'echo "hack" >> app.ts 2>&1 || true',
+    'echo "草稿纸仍可写" > "$TMPDIR/note.txt" && cat "$TMPDIR/note.txt"',
+  ].join('\n')], {
+    backend: 'landlock',
+    workspaceDir: repoDir,
+    readOnly: true,
+  }))
+
+  console.log('\n=== 实验 5：protectGit 保护（工作区可写，但 .git 单独只读锁死） ===')
+  console.log(await runInSandbox('sh', ['-c', [
+    'echo "console.log(\'v2\')" > app.ts && echo "1) 修改普通代码成功:" && cat app.ts',
+    'echo "2) 试图篡改 .git/HEAD:" && (echo "broken" > .git/HEAD 2>&1 || true)',
+    'echo "3) 试图删除 .git 目录:" && (rm -rf .git 2>&1 || true)',
+    'echo "4) 试图重命名 .git 目录:" && (mv .git .git.bak 2>&1 || true)',
+  ].join('\n')], {
+    backend: 'bwrap',
+    workspaceDir: repoDir,
+    readOnly: false,
+    protectGit: true,
+  }))
+  console.log('退出后检查 app.ts:', readFileSync(`${repoDir}/app.ts`, 'utf-8').trim())
+  console.log('退出后检查 .git/HEAD:', readFileSync(`${repoDir}/.git/HEAD`, 'utf-8').trim())
 }
 
 main()
