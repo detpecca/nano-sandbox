@@ -6,6 +6,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 export type AccessMode = 'read' | 'write'
@@ -17,6 +18,14 @@ export interface PolicyInput {
   network?: boolean
   tmpfsSizeBytes?: number
   timeoutMs?: number
+  /** stdout / stderr 各自的最大保留字节数（默认 64KB，防撑爆内存和 LLM 上下文） */
+  maxOutputBytes?: number
+  /** 限制沙箱最多可用的 CPU 核心数（默认 1 核，通过 taskset 亲和性绑定） */
+  maxCpuCores?: number
+  /** 限制单进程虚拟内存上限（默认 512MB，通过 prlimit --as 强制限制） */
+  memoryLimitBytes?: number
+  /** 限制单文件最大写入字节数（默认 32MB，通过 prlimit --fsize 防止写爆磁盘） */
+  maxFileSizeBytes?: number
   extraEnv?: Record<string, string>
 }
 
@@ -27,6 +36,10 @@ export interface SandboxPolicy {
   readonly network: boolean
   readonly tmpfsSizeBytes: number
   readonly timeoutMs: number
+  readonly maxOutputBytes: number
+  readonly maxCpuCores: number
+  readonly memoryLimitBytes: number
+  readonly maxFileSizeBytes: number
   readonly extraEnv?: Readonly<Record<string, string>>
   /**
    * 进程内工具（readFile / writeFile / editFile）统一调用的路径守卫。
@@ -138,6 +151,11 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const network = input.network ?? false
   const tmpfsSizeBytes = input.tmpfsSizeBytes ?? 64 * 1024 * 1024
   const timeoutMs = input.timeoutMs ?? 3000
+  const maxOutputBytes = Math.max(256, input.maxOutputBytes ?? 64 * 1024)
+  const hostCpus = Math.max(1, availableParallelism())
+  const maxCpuCores = Math.min(hostCpus, Math.max(1, Math.floor(input.maxCpuCores ?? 1)))
+  const memoryLimitBytes = Math.max(16 * 1024 * 1024, input.memoryLimitBytes ?? 512 * 1024 * 1024)
+  const maxFileSizeBytes = Math.max(1024 * 1024, input.maxFileSizeBytes ?? 32 * 1024 * 1024)
   const extraEnv = input.extraEnv ? Object.freeze({ ...input.extraEnv }) : undefined
 
   const gitDir = join(workspaceDir, '.git')
@@ -177,6 +195,10 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     network,
     tmpfsSizeBytes,
     timeoutMs,
+    maxOutputBytes,
+    maxCpuCores,
+    memoryLimitBytes,
+    maxFileSizeBytes,
     extraEnv,
     assertPathAccess,
   })

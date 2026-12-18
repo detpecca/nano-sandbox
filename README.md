@@ -29,6 +29,12 @@
   - **Tier 1 (`bwrap`)**：独立 Mount / PID / Network / User / IPC / UTS Namespace + `/usr` 只读地基 + 限额内存盘 `tmpfs` 挂载 `/tmp`（用完即焚）+ `--die-with-parent`（连 `setsid` 进程外逃也由内核彻底连根拔起）。
   - **Tier 2 (`Landlock`)**：Linux 5.13+ 原生 LSM，无需 root 和 User Namespace，原地给进程及所有子进程永久扣上文件白名单手铐；自动创建本次专属临时草稿目录并在退出后清理。
   - **Tier 3 (`plain`, 默认禁用)**：遵循 Fail-Closed 原则，仅在显式配置 `allowUnsafePlain: true` 时才允许降级到无文件系统隔离模式。
+- **输出上限截断（防日志炸弹）**：`stdout` / `stderr` 使用有界字节收集器（默认各 64KB，`maxOutputBytes`），超出部分直接丢弃不占主进程内存，返回 `stdoutTruncated` / `stderrTruncated` 并在末尾附加明确截断提示，保护宿主机内存与大模型上下文窗口。
+- **硬件资源配额（无需 root）**：通过 `taskset` + `prlimit` 给沙箱套上内核硬配额：
+  - `maxCpuCores`（默认 1 核）：通过 CPU 亲和性将沙箱进程树绑定在指定核数内，无法吃满宿主机全部 CPU。
+  - `memoryLimitBytes`（默认 512MB）：通过 `RLIMIT_AS` 限制单进程虚拟内存上限，内存炸弹直接触发 `ENOMEM` / `MemoryError`。
+  - `maxFileSizeBytes`（默认 32MB）：通过 `RLIMIT_FSIZE` 限制单文件最大写入体积，超出直接触发 `SIGXFSZ (File size limit exceeded)`。
+  - `RLIMIT_CPU`：联动 `timeoutMs` 限制累计 CPU 计算时间。
 - **沙箱故障识别与进程防崩溃**：
   - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
   - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
@@ -43,6 +49,8 @@
                 │  - workspaceDir (真实物理路径) │
                 │  - readOnly / protectGit     │
                 │  - network / timeoutMs       │
+                │  - maxOutputBytes (输出截断)  │
+                │  - CPU / 内存 / 单文件硬配额   │
                 │  - assertPathAccess()        │
                 └──────────────┬───────────────┘
                                │
@@ -51,9 +59,10 @@
   通道 1：命令沙箱 exec()                     通道 2：进程内文件工具
   (sandbox.ts)                               readFile / writeFile / editFile
    ├─ 初始化真实配置探针 (Fail-Closed)          └─ 每次读写先过 assertPathAccess()
-   ├─ 环境清洗 + 进程组超时强杀 + error 兜底       ├─ 穿透软链 & 悬空软链
-   ├─ RunnerFailureRule 区分沙箱故障/业务失败      ├─ 校验工作区边界
-   ├─ Tier 1: bwrap (Namespaces + tmpfs)         └─ 校验 readOnly & .git 保护
+   ├─ 环境清洗 + 有界输出截断 + error 兜底         ├─ 穿透软链 & 悬空软链
+   ├─ taskset + prlimit 硬件配额包装              ├─ 校验工作区边界
+   ├─ RunnerFailureRule 区分沙箱故障/业务失败      └─ 校验 readOnly & .git 保护
+   ├─ Tier 1: bwrap (Namespaces + tmpfs)
    ├─ Tier 2: landlock-exec.py (无 UserNS)
    └─ Tier 3: plain (仅 allowUnsafePlain 启用)
 ```
@@ -98,13 +107,17 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 ```ts
 import { createSandbox } from './sandbox.ts'
 
-// 创建一个可写工作区、保护 .git、默认断网的沙箱（自动探测最优后端）
+// 创建一个可写工作区、保护 .git、默认断网、带硬件与输出配额的沙箱（自动探测最优后端）
 const sandbox = createSandbox({
   workspaceDir: '/tmp/my-project',
   readOnly: false,
   protectGit: true,
   network: false,
   timeoutMs: 3000,
+  maxOutputBytes: 64 * 1024,          // stdout/stderr 各最多保留 64KB
+  maxCpuCores: 1,                     // 最多使用 1 个 CPU 核心
+  memoryLimitBytes: 512 * 1024 * 1024,// 单进程虚拟内存上限 512MB
+  maxFileSizeBytes: 32 * 1024 * 1024, // 单文件写入上限 32MB
 })
 
 // 通道 1：受控执行命令（status 明确区分 ok / command_failed / timeout / sandbox_failed）
@@ -127,12 +140,16 @@ sandbox.editFile('hello.txt', 'hello', 'hi')
    - 降级到 `Landlock` 时，进程内 `writeFile`/`editFile` 仍会拦截 `.git` 写入，但 `exec` 子进程在可写模式下无法单独撤销 `.git` 写权限（若只需查代码，开启 `readOnly: true` 即可在 `Landlock` 下连同 `.git` 全部锁死）。
 2. **WSL 2 跨盘挂载 (`/mnt/*`) 与 Landlock**：
    Landlock 规则绑定在 Linux 内核的 `struct inode` 对象上。WSL 2 访问 Windows 盘的 `/mnt/c`、`/mnt/d` 走 `9p/drvfs` 文件系统，inode 缓存行为与原生 Linux 文件系统不同，建议在 Landlock 模式下使用原生 Linux 路径（如 `/tmp/...` 或 `/home/...`）。
+3. **`prlimit` vs `Cgroups v2` 硬件配额边界**：
+   - `taskset` + `prlimit` 无需 `root` 也不依赖 `systemd`，在 WSL 2 和普通容器中均可直接生效；
+   - 但 `prlimit --as` 是**单进程维度**的虚拟内存上限（多进程 `fork` 内存会叠加）。若需对**整棵进程树总内存和总进程数**做严格封顶（防多进程内存叠加与 Fork 炸弹），生产环境可在带 `systemd` 的 Linux 宿主机上叠加 **Cgroups v2**（如 `systemd-run --user --scope -p MemoryMax=... -p CPUQuota=... -p TasksMax=...`）。
 
 ---
 
 ## 演进记录
 
-- **v0.5**（当前）：新增真实配置启动探针与默认 Fail-Closed 保护（`allowUnsafePlain` 显式授权才允许 `plain`）、`RunnerFailureRule` 区分沙箱故障与业务失败（`ExecStatus`），修复 `child.on('error')` 缺失导致的进程崩溃风险。
+- **v0.6**（当前）：新增有界输出截断（`maxOutputBytes` + `stdoutTruncated`/`stderrTruncated`）与无特权硬件资源配额（`taskset` 限 CPU 核数 + `prlimit` 限内存/CPU 时间/单文件写入上限）。
+- **v0.5**：新增真实配置启动探针与默认 Fail-Closed 保护（`allowUnsafePlain` 显式授权才允许 `plain`）、`RunnerFailureRule` 区分沙箱故障与业务失败（`ExecStatus`），修复 `child.on('error')` 缺失导致的进程崩溃风险。
 - **v0.4**：抽出 `SandboxPolicy` 作为单一事实来源，统一管控 `exec` 与进程内 `readFile` / `writeFile` / `editFile`（含悬空软链防护），拆分 `policy.ts` / `sandbox.ts` / `demo.ts`。
 - **v0.3**：新增 `readOnly` 只读模式、`.git` 嵌套只读挂载保护、工作区 `realpathSync` 防软链越界校验，以及 `bwrap` → `Landlock` → `plain` 三级自动探测降级。
 - **v0.2**：引入 `bubblewrap` (`bwrap`) 实现 Mount / PID / Network Namespace 隔离与限额 `tmpfs` 草稿纸。

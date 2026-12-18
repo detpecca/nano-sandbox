@@ -147,6 +147,36 @@ async function main() {
   const simulatedLandlockErr = matchRunnerFailure('landlock', 125, '[landlock-runner] 沙箱初始化失败: Operation not permitted')
   console.log('  4) 识别 bwrap 沙箱自身故障:', simulatedBwrapErr)
   console.log('  5) 识别 Landlock 沙箱自身故障:', simulatedLandlockErr)
+
+  console.log('\n====================================================')
+  console.log('实验 6：输出上限截断（防止日志炸弹撑爆主进程内存和 LLM 上下文）')
+  console.log('====================================================')
+  const cappedSandbox = createSandbox({
+    workspaceDir: repoDir,
+    maxOutputBytes: 256, // 故意设 256 字节，测试疯狂打印 200KB
+  })
+  const spamRes = await cappedSandbox.exec('python3', ['-c', 'print("A" * 200000)'])
+  console.log('  stdoutTruncated:', spamRes.stdoutTruncated, '返回字符串长度:', spamRes.stdout.length)
+  console.log('  输出末尾预览:', spamRes.stdout.slice(-90))
+
+  console.log('\n====================================================')
+  console.log('实验 7：硬件资源配额（CPU 核数=1、内存上限=128MB、单文件上限=2MB）')
+  console.log('====================================================')
+  const quotaSandbox = createSandbox({
+    workspaceDir: repoDir,
+    maxCpuCores: 1,
+    memoryLimitBytes: 128 * 1024 * 1024,
+    maxFileSizeBytes: 2 * 1024 * 1024,
+  })
+
+  const cpuRes = await quotaSandbox.exec('sh', ['-c', 'echo "可用核数=$(nproc), 绑定列表=$(grep Cpus_allowed_list /proc/self/status | awk \'{print $2}\')"'])
+  console.log('  1) CPU 核数配额验证:', cpuRes.stdout)
+
+  const memBoom = await quotaSandbox.exec('python3', ['-c', 'bytearray(200 * 1024 * 1024); print("escaped")'])
+  console.log('  2) 内存炸弹(试图吃 200MB):', { status: memBoom.status, exitCode: memBoom.exitCode, lastErrLine: memBoom.stderr.split('\n').at(-1) })
+
+  const fileBoom = await quotaSandbox.exec('sh', ['-c', 'dd if=/dev/zero of=./big.bin bs=1M count=5 2>&1'])
+  console.log('  3) 磁盘单文件炸弹(试图写 5MB):', { status: fileBoom.status, exitCode: fileBoom.exitCode, output: fileBoom.stdout || fileBoom.stderr })
 }
 
 main()

@@ -33,6 +33,8 @@ export interface ExecResult {
   signal: NodeJS.Signals | null
   stdout: string
   stderr: string
+  stdoutTruncated: boolean
+  stderrTruncated: boolean
   timedOut: boolean
   /** 仅当 status === 'sandbox_failed' 时有值，明确告知这是沙箱基础设施故障而非业务报错 */
   sandboxError?: string
@@ -78,12 +80,12 @@ const RUNNER_FAILURE_RULES: readonly RunnerFailureRule[] = [
   {
     backend: 'bwrap',
     // bwrap: execvp ... 是业务命令不存在（业务失败）；其他 bwrap: 报错才是沙箱自身故障
-    pattern: /^bwrap:\s+(?!execvp\b).+/im,
-    reason: 'bwrap 沙箱运行时初始化失败（可能是 User Namespace 或挂载受限）',
+    pattern: /^(?:bwrap:\s+(?!execvp\b)|(?:prlimit|taskset):).+/im,
+    reason: 'bwrap 沙箱运行时初始化失败（可能是 User Namespace、挂载或配额受限）',
   },
   {
     backend: 'landlock',
-    pattern: /\[landlock-runner\]|landlock_(create_ruleset|add_rule|restrict_self)|prctl\(NO_NEW_PRIVS\)/i,
+    pattern: /\[landlock-runner\]|landlock_(create_ruleset|add_rule|restrict_self)|prctl\(NO_NEW_PRIVS\)|^(?:prlimit|taskset):/im,
     reason: 'Landlock 沙箱加锁失败（可能是内核不支持或目录所在文件系统不兼容）',
   },
 ]
@@ -117,6 +119,46 @@ function buildSafeEnv(
     LANG: 'C.UTF-8',
     TERM: 'xterm-256color',
     ...extraEnv,
+  }
+}
+
+// ==========================================
+// 积木 1.5：有界输出收集器（防止日志炸弹撑爆 Node 内存和 LLM 上下文）
+// ==========================================
+function createBoundedCollector(maxBytes: number) {
+  const chunks: Buffer[] = []
+  let keptBytes = 0
+  let totalBytes = 0
+  let truncated = false
+
+  return {
+    push(chunk: Buffer): void {
+      totalBytes += chunk.length
+      if (keptBytes >= maxBytes) {
+        truncated = true
+        return
+      }
+      const remaining = maxBytes - keptBytes
+      if (chunk.length <= remaining) {
+        chunks.push(chunk)
+        keptBytes += chunk.length
+      } else {
+        chunks.push(chunk.subarray(0, remaining))
+        keptBytes += remaining
+        truncated = true
+      }
+    },
+    finish(): { text: string; truncated: boolean } {
+      const raw = Buffer.concat(chunks, keptBytes).toString('utf-8').trim()
+      if (!truncated) {
+        return { text: raw, truncated: false }
+      }
+      const notice = `[output truncated: kept ${keptBytes}/${totalBytes} bytes, limit=${maxBytes}]`
+      return {
+        text: raw ? `${raw}\n${notice}` : notice,
+        truncated: true,
+      }
+    },
   }
 }
 
@@ -234,8 +276,31 @@ function buildLandlockInvocation(
 }
 
 // ==========================================
+// 积木 2.5：硬件资源配额包装（无需 root：CPU 核数 + 内存上限 + CPU 时间 + 单文件大小）
+// ==========================================
+function wrapWithResourceLimits(inv: Invocation, policy: SandboxPolicy): Invocation {
+  const cpuList = policy.maxCpuCores === 1 ? '0' : `0-${policy.maxCpuCores - 1}`
+  const cpuTimeSec = Math.max(1, Math.ceil(policy.timeoutMs / 1000) * policy.maxCpuCores)
+
+  return {
+    ...inv,
+    bin: 'taskset',
+    argv: [
+      '-c', cpuList,
+      'prlimit',
+      `--as=${policy.memoryLimitBytes}`,
+      `--cpu=${cpuTimeSec}`,
+      `--fsize=${policy.maxFileSizeBytes}`,
+      '--',
+      inv.bin,
+      ...inv.argv,
+    ],
+  }
+}
+
+// ==========================================
 // 积木 3：真实配置启动探针（Fail-Closed）
-// 用真实 policy 试跑一次 /usr/bin/true，确保当前内核与挂载配置确实可用
+// 用真实 policy 试跑一次 /usr/bin/true，确保当前内核、挂载与硬件配额均可用
 // ==========================================
 function runStartupProbe(
   backend: 'bwrap' | 'landlock',
@@ -246,10 +311,11 @@ function runStartupProbe(
     return { ok: false, reason: `缺少 Landlock 启动器: ${LANDLOCK_HELPER}` }
   }
 
-  const inv =
+  const rawInv =
     backend === 'bwrap'
       ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin)
       : buildLandlockInvocation('/usr/bin/true', [], policy, false)
+  const inv = wrapWithResourceLimits(rawInv, policy)
 
   try {
     const res = spawnSync(inv.bin, inv.argv, {
@@ -326,14 +392,14 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   const backend = selectBackendFailClosed(requested, policy, allowUnsafePlain, bwrapBin)
 
   function exec(command: string, args: string[] = []): Promise<ExecResult> {
-    let invocation: Invocation
+    let rawInvocation: Invocation
 
     if (backend === 'bwrap') {
-      invocation = buildBwrapInvocation(command, args, policy, bwrapBin)
+      rawInvocation = buildBwrapInvocation(command, args, policy, bwrapBin)
     } else if (backend === 'landlock') {
-      invocation = buildLandlockInvocation(command, args, policy)
+      rawInvocation = buildLandlockInvocation(command, args, policy)
     } else {
-      invocation = {
+      rawInvocation = {
         bin: command,
         argv: args,
         tmpDir: '/tmp',
@@ -342,9 +408,12 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       }
     }
 
+    // 统一在最外层套上硬件资源配额（CPU 核数 + 虚拟内存上限 + CPU 时间 + 单文件上限）
+    const invocation = wrapWithResourceLimits(rawInvocation, policy)
+
     return new Promise((resolvePromise) => {
-      let stdout = ''
-      let stderr = ''
+      const stdoutCollector = createBoundedCollector(policy.maxOutputBytes)
+      const stderrCollector = createBoundedCollector(policy.maxOutputBytes)
       let timedOut = false
       let settled = false
 
@@ -371,14 +440,17 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
 
       // 关键修复：必须监听 error 事件，防止 ENOENT/EACCES 变成未捕获异常崩掉主进程
       child.on('error', (err) => {
+        const out = stdoutCollector.finish()
         if (backend === 'plain') {
           finish({
             status: 'command_failed',
             backend,
             exitCode: null,
             signal: null,
-            stdout: stdout.trim(),
+            stdout: out.text,
             stderr: err.message,
+            stdoutTruncated: out.truncated,
+            stderrTruncated: false,
             timedOut: false,
           })
           return
@@ -389,24 +461,26 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           backend,
           exitCode: null,
           signal: null,
-          stdout: stdout.trim(),
+          stdout: out.text,
           stderr: err.message,
+          stdoutTruncated: out.truncated,
+          stderrTruncated: false,
           timedOut: false,
           sandboxError: `沙箱进程启动失败 (${invocation.bin}): ${err.message}`,
         })
       })
 
       child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString()
+        stdoutCollector.push(chunk)
       })
 
       child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString()
+        stderrCollector.push(chunk)
       })
 
       child.on('close', (code, signal) => {
-        const cleanStdout = stdout.trim()
-        const cleanStderr = stderr.trim()
+        const out = stdoutCollector.finish()
+        const err = stderrCollector.finish()
 
         if (timedOut) {
           finish({
@@ -414,22 +488,26 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             backend,
             exitCode: code,
             signal,
-            stdout: cleanStdout,
-            stderr: cleanStderr,
+            stdout: out.text,
+            stderr: err.text,
+            stdoutTruncated: out.truncated,
+            stderrTruncated: err.truncated,
             timedOut: true,
           })
           return
         }
 
-        const sandboxError = matchRunnerFailure(backend, code, cleanStderr)
+        const sandboxError = matchRunnerFailure(backend, code, err.text)
         if (sandboxError) {
           finish({
             status: 'sandbox_failed',
             backend,
             exitCode: code,
             signal,
-            stdout: cleanStdout,
-            stderr: cleanStderr,
+            stdout: out.text,
+            stderr: err.text,
+            stdoutTruncated: out.truncated,
+            stderrTruncated: err.truncated,
             timedOut: false,
             sandboxError,
           })
@@ -441,8 +519,10 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           backend,
           exitCode: code,
           signal,
-          stdout: cleanStdout,
-          stderr: cleanStderr,
+          stdout: out.text,
+          stderr: err.text,
+          stdoutTruncated: out.truncated,
+          stderrTruncated: err.truncated,
           timedOut: false,
         })
       })
