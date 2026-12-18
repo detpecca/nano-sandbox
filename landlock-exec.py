@@ -176,13 +176,23 @@ def main() -> None:
         print("缺少要执行的命令（请在 -- 后提供）", file=sys.stderr)
         sys.exit(2)
 
-    apply_landlock(ro_paths, rw_paths)
-
-    if chdir:
-        os.chdir(chdir)
+    try:
+        apply_landlock(ro_paths, rw_paths)
+        if chdir:
+            os.chdir(chdir)
+    except OSError as exc:
+        print(f"[landlock-runner] 沙箱初始化失败: {exc}", file=sys.stderr)
+        sys.exit(125)
 
     # 5. 原地变身成目标命令，手铐由内核强制继承
-    os.execvp(cmd[0], cmd)
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        print(f"execvp {cmd[0]}: No such file or directory", file=sys.stderr)
+        sys.exit(127)
+    except PermissionError:
+        print(f"execvp {cmd[0]}: Permission denied", file=sys.stderr)
+        sys.exit(126)
 
 
 if __name__ == "__main__":

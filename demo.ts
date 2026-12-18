@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createSandbox } from './sandbox.ts'
+import { createSandbox, matchRunnerFailure } from './sandbox.ts'
 
 function expectBlocked(label: string, fn: () => void): void {
   try {
@@ -102,6 +102,51 @@ async function main() {
   })
   const llExec = await llSandbox.exec('sh', ['-c', 'cat /home/liting/.bashrc 2>&1 || true'])
   console.log('  [拦截成功] Landlock exec 偷读 ~/.bashrc ->', llExec.stdout)
+
+  console.log('\n====================================================')
+  console.log('实验 4：启动探针 + Fail-Closed 保护')
+  console.log('====================================================')
+  expectBlocked('指定不存在的 bwrap 时 Fail-Closed 拒绝启动', () => {
+    createSandbox({
+      workspaceDir: repoDir,
+      backend: 'bwrap',
+      bwrapBin: 'bwrap-does-not-exist',
+    })
+  })
+  expectBlocked('未授权 allowUnsafePlain 时拒绝 plain 模式', () => {
+    createSandbox({
+      workspaceDir: repoDir,
+      backend: 'plain',
+    })
+  })
+  const autoFallback = createSandbox({
+    workspaceDir: repoDir,
+    backend: 'auto',
+    bwrapBin: 'bwrap-does-not-exist',
+  })
+  console.log('  [自动降级成功] bwrap 缺失时 auto 探针自动切换至:', autoFallback.backend)
+
+  console.log('\n====================================================')
+  console.log('实验 5：区分“业务失败” vs “沙箱故障” + child.on(error) 不崩主进程')
+  console.log('====================================================')
+  const bizErr = await rwSandbox.exec('sh', ['-c', 'echo "SyntaxError: bad code" >&2; exit 1'])
+  console.log('  1) AI 业务脚本报错:', { status: bizErr.status, exitCode: bizErr.exitCode, sandboxError: bizErr.sandboxError })
+
+  const missingCmd = await rwSandbox.exec('command-that-does-not-exist')
+  console.log('  2) 业务命令不存在(bwrap):', { status: missingCmd.status, exitCode: missingCmd.exitCode, sandboxError: missingCmd.sandboxError })
+
+  const plainSandbox = createSandbox({
+    workspaceDir: repoDir,
+    backend: 'plain',
+    allowUnsafePlain: true,
+  })
+  const plainMissing = await plainSandbox.exec('command-that-does-not-exist')
+  console.log('  3) plain 模式 spawn ENOENT(优雅返回不崩进程):', { status: plainMissing.status, stderr: plainMissing.stderr })
+
+  const simulatedBwrapErr = matchRunnerFailure('bwrap', 1, 'bwrap: setting up uid map: Permission denied')
+  const simulatedLandlockErr = matchRunnerFailure('landlock', 125, '[landlock-runner] 沙箱初始化失败: Operation not permitted')
+  console.log('  4) 识别 bwrap 沙箱自身故障:', simulatedBwrapErr)
+  console.log('  5) 识别 Landlock 沙箱自身故障:', simulatedLandlockErr)
 }
 
 main()

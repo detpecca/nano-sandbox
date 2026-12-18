@@ -13,18 +13,29 @@ import { createPolicy } from './policy.ts'
 import type { PolicyInput, SandboxPolicy } from './policy.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
+export type ExecStatus = 'ok' | 'command_failed' | 'timeout' | 'sandbox_failed'
 
 export interface SandboxOptions extends PolicyInput {
   backend?: 'auto' | SandboxBackend
+  /**
+   * Fail-Closed 保护开关（默认 false）：
+   * 只有显式设为 true 时，才允许在内核隔离不可用时降级到无隔离的 plain 模式。
+   */
+  allowUnsafePlain?: boolean
+  /** 可选自定义 bwrap 可执行文件路径（默认 'bwrap'） */
+  bwrapBin?: string
 }
 
 export interface ExecResult {
+  status: ExecStatus
   backend: SandboxBackend
   exitCode: number | null
   signal: NodeJS.Signals | null
   stdout: string
   stderr: string
   timedOut: boolean
+  /** 仅当 status === 'sandbox_failed' 时有值，明确告知这是沙箱基础设施故障而非业务报错 */
+  sandboxError?: string
 }
 
 export interface Sandbox {
@@ -38,8 +49,59 @@ export interface Sandbox {
   editFile(targetPath: string, oldText: string, newText: string): void
 }
 
+interface Invocation {
+  bin: string
+  argv: string[]
+  tmpDir: string
+  cwd?: string
+  cleanup: () => void
+}
+
+interface ProbeResult {
+  ok: boolean
+  reason?: string
+}
+
+export interface RunnerFailureRule {
+  backend: SandboxBackend
+  pattern: RegExp
+  reason: string
+}
+
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 const LANDLOCK_HELPER = resolve(CURRENT_DIR, 'landlock-exec.py')
+
+// ==========================================
+// 沙箱故障识别规则（区分“沙箱启动坏了” vs “业务脚本报错”）
+// ==========================================
+const RUNNER_FAILURE_RULES: readonly RunnerFailureRule[] = [
+  {
+    backend: 'bwrap',
+    // bwrap: execvp ... 是业务命令不存在（业务失败）；其他 bwrap: 报错才是沙箱自身故障
+    pattern: /^bwrap:\s+(?!execvp\b).+/im,
+    reason: 'bwrap 沙箱运行时初始化失败（可能是 User Namespace 或挂载受限）',
+  },
+  {
+    backend: 'landlock',
+    pattern: /\[landlock-runner\]|landlock_(create_ruleset|add_rule|restrict_self)|prctl\(NO_NEW_PRIVS\)/i,
+    reason: 'Landlock 沙箱加锁失败（可能是内核不支持或目录所在文件系统不兼容）',
+  },
+]
+
+export function matchRunnerFailure(
+  backend: SandboxBackend,
+  exitCode: number | null,
+  stderr: string,
+): string | undefined {
+  if (exitCode === 0) return undefined
+  for (const rule of RUNNER_FAILURE_RULES) {
+    if (rule.backend === backend && rule.pattern.test(stderr)) {
+      const firstLine = stderr.split('\n').find((line) => rule.pattern.test(line))?.trim()
+      return firstLine ? `${rule.reason}: ${firstLine}` : rule.reason
+    }
+  }
+  return undefined
+}
 
 // ==========================================
 // 积木 1：环境清洗（最小白名单）
@@ -80,38 +142,14 @@ function killProcessGroup(pid: number): void {
 }
 
 // ==========================================
-// 积木 3：运行时能力探测（bwrap → landlock → plain）
-// ==========================================
-function canUseBwrap(): boolean {
-  const probe = spawnSync('bwrap', [
-    '--ro-bind', '/usr', '/usr',
-    '--symlink', 'usr/lib', '/lib',
-    '--symlink', 'usr/lib64', '/lib64',
-    '--unshare-all',
-    '--', '/usr/bin/true',
-  ], { stdio: 'ignore', timeout: 2000 })
-  return probe.status === 0
-}
-
-function canUseLandlock(): boolean {
-  if (!existsSync(LANDLOCK_HELPER)) return false
-  const probe = spawnSync('python3', [LANDLOCK_HELPER, '--probe'], {
-    stdio: 'ignore',
-    timeout: 2000,
-  })
-  return probe.status === 0
-}
-
-export function detectBackend(): SandboxBackend {
-  if (canUseBwrap()) return 'bwrap'
-  if (canUseLandlock()) return 'landlock'
-  return 'plain'
-}
-
-// ==========================================
 // Tier 1 后端：从同一份 SandboxPolicy 派生 bwrap 参数
 // ==========================================
-function buildBwrapInvocation(command: string, args: string[], policy: SandboxPolicy) {
+function buildBwrapInvocation(
+  command: string,
+  args: string[],
+  policy: SandboxPolicy,
+  bwrapBin: string,
+): Invocation {
   const bwrapArgs: string[] = [
     '--ro-bind', '/usr', '/usr',
     '--symlink', 'usr/bin', '/bin',
@@ -150,16 +188,26 @@ function buildBwrapInvocation(command: string, args: string[], policy: SandboxPo
   }
 
   bwrapArgs.push('--', command, ...args)
-  return { bin: 'bwrap', argv: bwrapArgs, tmpDir: '/tmp', cleanup: () => {} }
+  return { bin: bwrapBin, argv: bwrapArgs, tmpDir: '/tmp', cleanup: () => {} }
 }
 
 // ==========================================
 // Tier 2 后端：从同一份 SandboxPolicy 派生 Landlock 参数
 // ==========================================
-function buildLandlockInvocation(command: string, args: string[], policy: SandboxPolicy) {
+function buildLandlockInvocation(
+  command: string,
+  args: string[],
+  policy: SandboxPolicy,
+  warnOnGit = true,
+): Invocation {
   const scratchDir = mkdtempSync('/tmp/nano-sandbox-')
 
-  if (!policy.readOnly && policy.protectGit && existsSync(resolve(policy.workspaceDir, '.git'))) {
+  if (
+    warnOnGit &&
+    !policy.readOnly &&
+    policy.protectGit &&
+    existsSync(resolve(policy.workspaceDir, '.git'))
+  ) {
     console.warn(
       '[nano-sandbox] 提示：Landlock 的 exec 通道不支持对可写父目录的 .git 子目录单独降只读（进程内 writeFile/editFile 仍会拦截）',
     )
@@ -186,30 +234,105 @@ function buildLandlockInvocation(command: string, args: string[], policy: Sandbo
 }
 
 // ==========================================
-// 核心工厂：基于单一事实来源创建统一沙箱（exec + 文件工具同源）
+// 积木 3：真实配置启动探针（Fail-Closed）
+// 用真实 policy 试跑一次 /usr/bin/true，确保当前内核与挂载配置确实可用
+// ==========================================
+function runStartupProbe(
+  backend: 'bwrap' | 'landlock',
+  policy: SandboxPolicy,
+  bwrapBin: string,
+): ProbeResult {
+  if (backend === 'landlock' && !existsSync(LANDLOCK_HELPER)) {
+    return { ok: false, reason: `缺少 Landlock 启动器: ${LANDLOCK_HELPER}` }
+  }
+
+  const inv =
+    backend === 'bwrap'
+      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin)
+      : buildLandlockInvocation('/usr/bin/true', [], policy, false)
+
+  try {
+    const res = spawnSync(inv.bin, inv.argv, {
+      env: buildSafeEnv(inv.tmpDir, policy.extraEnv),
+      encoding: 'utf-8',
+      timeout: 2000,
+    })
+
+    if (res.error) {
+      return { ok: false, reason: `${inv.bin} 启动失败: ${res.error.message}` }
+    }
+    if (res.status !== 0) {
+      const detail = (res.stderr || '').trim() || `exit code ${res.status}`
+      return { ok: false, reason: `${backend} 探针失败: ${detail}` }
+    }
+    return { ok: true }
+  } finally {
+    inv.cleanup()
+  }
+}
+
+function selectBackendFailClosed(
+  requested: 'auto' | SandboxBackend,
+  policy: SandboxPolicy,
+  allowUnsafePlain: boolean,
+  bwrapBin: string,
+): SandboxBackend {
+  if (requested === 'plain') {
+    if (!allowUnsafePlain) {
+      throw new Error(
+        'Fail-Closed 拦截：禁止静默使用无隔离的 plain 模式；如确需无隔离执行，请显式传入 allowUnsafePlain: true',
+      )
+    }
+    return 'plain'
+  }
+
+  if (requested === 'bwrap' || requested === 'landlock') {
+    const probe = runStartupProbe(requested, policy, bwrapBin)
+    if (!probe.ok) {
+      throw new Error(`Fail-Closed 拦截：指定的 ${requested} 后端启动探针未通过 (${probe.reason})`)
+    }
+    return requested
+  }
+
+  // auto 模式：严格按 Tier 1 (bwrap) -> Tier 2 (landlock) 探针探测
+  const bwrapProbe = runStartupProbe('bwrap', policy, bwrapBin)
+  if (bwrapProbe.ok) return 'bwrap'
+
+  const landlockProbe = runStartupProbe('landlock', policy, bwrapBin)
+  if (landlockProbe.ok) return 'landlock'
+
+  if (allowUnsafePlain) {
+    console.warn(
+      `[nano-sandbox] 警告：内核隔离均不可用，按 allowUnsafePlain=true 降级为 plain 模式 (${bwrapProbe.reason}; ${landlockProbe.reason})`,
+    )
+    return 'plain'
+  }
+
+  throw new Error(
+    `Fail-Closed 拦截：当前环境无可用内核隔离后端（bwrap: ${bwrapProbe.reason}；landlock: ${landlockProbe.reason}）。如确需无隔离降级，请显式设置 allowUnsafePlain: true`,
+  )
+}
+
+// ==========================================
+// 核心工厂：基于单一事实来源 + Fail-Closed 探针创建统一沙箱
 // ==========================================
 export function createSandbox(options: SandboxOptions = {}): Sandbox {
   const policy = createPolicy(options)
-  const backend: SandboxBackend =
-    options.backend && options.backend !== 'auto'
-      ? options.backend
-      : detectBackend()
+  const bwrapBin = options.bwrapBin ?? 'bwrap'
+  const allowUnsafePlain = options.allowUnsafePlain ?? false
+  const requested = options.backend ?? 'auto'
+
+  // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动
+  const backend = selectBackendFailClosed(requested, policy, allowUnsafePlain, bwrapBin)
 
   function exec(command: string, args: string[] = []): Promise<ExecResult> {
-    let invocation: {
-      bin: string
-      argv: string[]
-      tmpDir: string
-      cleanup: () => void
-      cwd?: string
-    }
+    let invocation: Invocation
 
     if (backend === 'bwrap') {
-      invocation = buildBwrapInvocation(command, args, policy)
+      invocation = buildBwrapInvocation(command, args, policy, bwrapBin)
     } else if (backend === 'landlock') {
       invocation = buildLandlockInvocation(command, args, policy)
     } else {
-      console.warn('[nano-sandbox] 警告：bwrap 和 Landlock 均不可用，已降级为 plain 模式')
       invocation = {
         bin: command,
         argv: args,
@@ -223,11 +346,54 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       let stdout = ''
       let stderr = ''
       let timedOut = false
+      let settled = false
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        if (child.pid) {
+          killProcessGroup(child.pid)
+        }
+      }, policy.timeoutMs)
+
+      const finish = (result: ExecResult) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        invocation.cleanup()
+        resolvePromise(result)
+      }
 
       const child = spawn(invocation.bin, invocation.argv, {
         env: buildSafeEnv(invocation.tmpDir, policy.extraEnv),
         cwd: invocation.cwd,
         detached: true,
+      })
+
+      // 关键修复：必须监听 error 事件，防止 ENOENT/EACCES 变成未捕获异常崩掉主进程
+      child.on('error', (err) => {
+        if (backend === 'plain') {
+          finish({
+            status: 'command_failed',
+            backend,
+            exitCode: null,
+            signal: null,
+            stdout: stdout.trim(),
+            stderr: err.message,
+            timedOut: false,
+          })
+          return
+        }
+
+        finish({
+          status: 'sandbox_failed',
+          backend,
+          exitCode: null,
+          signal: null,
+          stdout: stdout.trim(),
+          stderr: err.message,
+          timedOut: false,
+          sandboxError: `沙箱进程启动失败 (${invocation.bin}): ${err.message}`,
+        })
       })
 
       child.stdout.on('data', (chunk: Buffer) => {
@@ -238,23 +404,46 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         stderr += chunk.toString()
       })
 
-      const timer = setTimeout(() => {
-        timedOut = true
-        if (child.pid) {
-          killProcessGroup(child.pid)
-        }
-      }, policy.timeoutMs)
-
       child.on('close', (code, signal) => {
-        clearTimeout(timer)
-        invocation.cleanup()
-        resolvePromise({
+        const cleanStdout = stdout.trim()
+        const cleanStderr = stderr.trim()
+
+        if (timedOut) {
+          finish({
+            status: 'timeout',
+            backend,
+            exitCode: code,
+            signal,
+            stdout: cleanStdout,
+            stderr: cleanStderr,
+            timedOut: true,
+          })
+          return
+        }
+
+        const sandboxError = matchRunnerFailure(backend, code, cleanStderr)
+        if (sandboxError) {
+          finish({
+            status: 'sandbox_failed',
+            backend,
+            exitCode: code,
+            signal,
+            stdout: cleanStdout,
+            stderr: cleanStderr,
+            timedOut: false,
+            sandboxError,
+          })
+          return
+        }
+
+        finish({
+          status: code === 0 ? 'ok' : 'command_failed',
           backend,
           exitCode: code,
           signal,
-          stdout: stdout.trim(),
-          stderr: stderr.trim(),
-          timedOut,
+          stdout: cleanStdout,
+          stderr: cleanStderr,
+          timedOut: false,
         })
       })
     })

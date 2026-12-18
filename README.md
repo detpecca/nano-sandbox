@@ -9,8 +9,9 @@
 ## 核心设计理念
 
 1. **纵深防御（Defense in Depth）**：路径校验、环境变量清洗、进程组强杀、Linux 内核隔离层层叠加，任一层受限时仍有兜底。
-2. **能力探测 + 自动降级**：优先使用隔离最彻底的 `bwrap`（Namespaces）；在禁用非特权 User Namespace 的 Docker / 云服务器环境中，自动降级为内核原生 `Landlock` 文件锁。
+2. **真实配置探针 + Fail-Closed（故障关闭）**：初始化时使用真实挂载策略试跑 `/usr/bin/true`，依次探测 `bwrap`（Namespaces）→ `Landlock`（无 UserNS 降级）；若无可用内核隔离后端，默认直接拒绝启动，绝不静默裸奔（除非显式设置 `allowUnsafePlain: true`）。
 3. **单一事实来源（Single Source of Truth）**：命令行执行工具（`exec`）与进程内文件工具（`readFile` / `writeFile` / `editFile`）共享同一份 `SandboxPolicy`，杜绝“bash 拦住了但 writeFile 穿了”的策略割裂漏洞。
+4. **语义化错误分级**：通过 `RunnerFailureRule` 与 `child.on('error')` 严格区分“业务命令报错 (`command_failed`)”与“沙箱基础设施故障 (`sandbox_failed`)”，并防止 `ENOENT` 等 `spawn` 异常击穿 Agent 主进程。
 
 ---
 
@@ -23,10 +24,14 @@
 - **工作区 `readOnly` 与 `.git` 保护**：
   - `readOnly: true`：查代码/只读审计专用，工作区完全只读，临时草稿目录依然可写。
   - `protectGit: true`（默认开启）：工作区可写时，`bwrap` 通过嵌套 `--ro-bind` 将 `.git` 锁死（修改报 `EROFS`，删除/重命名挂载点报 `EBUSY`），进程内 `writeFile` / `editFile` 同步拦截。
-- **三级内核隔离与自动降级**：
+- **三级内核隔离、启动探针与 Fail-Closed**：
+  - **初始化探针**：`createSandbox()` 启动时即用真实挂载配置执行一次 `/usr/bin/true`，提前暴露 User Namespace 被禁、挂载受限或文件系统不兼容问题。
   - **Tier 1 (`bwrap`)**：独立 Mount / PID / Network / User / IPC / UTS Namespace + `/usr` 只读地基 + 限额内存盘 `tmpfs` 挂载 `/tmp`（用完即焚）+ `--die-with-parent`（连 `setsid` 进程外逃也由内核彻底连根拔起）。
   - **Tier 2 (`Landlock`)**：Linux 5.13+ 原生 LSM，无需 root 和 User Namespace，原地给进程及所有子进程永久扣上文件白名单手铐；自动创建本次专属临时草稿目录并在退出后清理。
-  - **Tier 3 (`plain`)**：当两者均不可用时作为最底线兜底，保留环境清洗与超时进程组强杀并发出警告。
+  - **Tier 3 (`plain`, 默认禁用)**：遵循 Fail-Closed 原则，仅在显式配置 `allowUnsafePlain: true` 时才允许降级到无文件系统隔离模式。
+- **沙箱故障识别与进程防崩溃**：
+  - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
+  - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
 
 ---
 
@@ -45,10 +50,12 @@
          ▼                                           ▼
   通道 1：命令沙箱 exec()                     通道 2：进程内文件工具
   (sandbox.ts)                               readFile / writeFile / editFile
-   ├─ 环境清洗 + 进程组超时强杀                └─ 每次读写先过 assertPathAccess()
-   ├─ Tier 1: bwrap (Namespaces + tmpfs)         ├─ 穿透软链 & 悬空软链
-   ├─ Tier 2: landlock-exec.py (无 UserNS)       ├─ 校验工作区边界
-   └─ Tier 3: plain (最底线兜底)                  └─ 校验 readOnly & .git 保护
+   ├─ 初始化真实配置探针 (Fail-Closed)          └─ 每次读写先过 assertPathAccess()
+   ├─ 环境清洗 + 进程组超时强杀 + error 兜底       ├─ 穿透软链 & 悬空软链
+   ├─ RunnerFailureRule 区分沙箱故障/业务失败      ├─ 校验工作区边界
+   ├─ Tier 1: bwrap (Namespaces + tmpfs)         └─ 校验 readOnly & .git 保护
+   ├─ Tier 2: landlock-exec.py (无 UserNS)
+   └─ Tier 3: plain (仅 allowUnsafePlain 启用)
 ```
 
 ---
@@ -100,9 +107,9 @@ const sandbox = createSandbox({
   timeoutMs: 3000,
 })
 
-// 通道 1：受控执行命令
+// 通道 1：受控执行命令（status 明确区分 ok / command_failed / timeout / sandbox_failed）
 const res = await sandbox.exec('sh', ['-c', 'ls -la'])
-console.log(res.backend, res.stdout)
+console.log(res.status, res.backend, res.stdout)
 
 // 通道 2：与 exec 共享同一份策略的进程内文件工具
 sandbox.writeFile('hello.txt', 'hello nano-sandbox\n')
@@ -125,7 +132,8 @@ sandbox.editFile('hello.txt', 'hello', 'hi')
 
 ## 演进记录
 
-- **v0.4**（当前）：抽出 `SandboxPolicy` 作为单一事实来源，统一管控 `exec` 与进程内 `readFile` / `writeFile` / `editFile`（含悬空软链防护），拆分 `policy.ts` / `sandbox.ts` / `demo.ts`。
+- **v0.5**（当前）：新增真实配置启动探针与默认 Fail-Closed 保护（`allowUnsafePlain` 显式授权才允许 `plain`）、`RunnerFailureRule` 区分沙箱故障与业务失败（`ExecStatus`），修复 `child.on('error')` 缺失导致的进程崩溃风险。
+- **v0.4**：抽出 `SandboxPolicy` 作为单一事实来源，统一管控 `exec` 与进程内 `readFile` / `writeFile` / `editFile`（含悬空软链防护），拆分 `policy.ts` / `sandbox.ts` / `demo.ts`。
 - **v0.3**：新增 `readOnly` 只读模式、`.git` 嵌套只读挂载保护、工作区 `realpathSync` 防软链越界校验，以及 `bwrap` → `Landlock` → `plain` 三级自动探测降级。
 - **v0.2**：引入 `bubblewrap` (`bwrap`) 实现 Mount / PID / Network Namespace 隔离与限额 `tmpfs` 草稿纸。
 - **v0.1**：最小可执行原型，实现环境变量白名单清洗与 POSIX 进程组超时强杀。
