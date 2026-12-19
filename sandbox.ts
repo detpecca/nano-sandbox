@@ -11,6 +11,8 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createPolicy } from './policy.ts'
 import type { PolicyInput, SandboxPolicy } from './policy.ts'
+import { startSandboxProxy } from './proxy.ts'
+import type { RunningProxy } from './proxy.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
 export type QuotaBackend = 'cgroup-v2' | 'rlimit'
@@ -78,6 +80,9 @@ export interface RunnerFailureRule {
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 const LANDLOCK_HELPER = resolve(CURRENT_DIR, 'landlock-exec.py')
+const PROXY_BRIDGE = resolve(CURRENT_DIR, 'proxy-bridge.py')
+const SANDBOX_PROXY_SOCK = '/run/nano-proxy/proxy.sock'
+const SANDBOX_PROXY_BRIDGE = '/run/nano-proxy/bridge.py'
 
 // ==========================================
 // 沙箱故障识别规则（区分“沙箱启动坏了” vs “业务脚本报错”）
@@ -197,6 +202,7 @@ function buildBwrapInvocation(
   args: string[],
   policy: SandboxPolicy,
   bwrapBin: string,
+  proxySocketPath?: string,
 ): Invocation {
   const bwrapArgs: string[] = [
     '--ro-bind', '/usr', '/usr',
@@ -229,15 +235,30 @@ function buildBwrapInvocation(
     '--unsetenv', 'XDG_RUNTIME_DIR',
   )
 
-  if (policy.network) {
+  if (policy.network === true) {
+    // 完全放开直连网络（仅在显式 network: true 时启用）
     bwrapArgs.push(
       '--share-net',
       '--ro-bind-try', '/etc/resolv.conf', '/etc/resolv.conf',
       '--ro-bind-try', '/etc/ssl', '/etc/ssl',
     )
+    bwrapArgs.push('--', command, ...args)
+  } else if (proxySocketPath) {
+    // 代理模式：保持 --unshare-all（彻底断直连网！），仅挂载唯一 Unix Socket + 只读桥接脚本
+    bwrapArgs.push(
+      '--ro-bind-try', '/etc/ssl', '/etc/ssl',
+      '--ro-bind', PROXY_BRIDGE, SANDBOX_PROXY_BRIDGE,
+      '--bind', proxySocketPath, SANDBOX_PROXY_SOCK,
+      '--',
+      'python3', SANDBOX_PROXY_BRIDGE,
+      '--sock', SANDBOX_PROXY_SOCK,
+      '--',
+      command, ...args,
+    )
+  } else {
+    bwrapArgs.push('--', command, ...args)
   }
 
-  bwrapArgs.push('--', command, ...args)
   return { bin: bwrapBin, argv: bwrapArgs, tmpDir: '/tmp', cleanup: () => {} }
 }
 
@@ -249,6 +270,7 @@ function buildLandlockInvocation(
   args: string[],
   policy: SandboxPolicy,
   warnOnGit = true,
+  proxySocketPath?: string,
 ): Invocation {
   const scratchDir = mkdtempSync('/tmp/nano-sandbox-')
 
@@ -263,6 +285,12 @@ function buildLandlockInvocation(
     )
   }
 
+  if (warnOnGit && proxySocketPath) {
+    console.warn(
+      '[nano-sandbox] 提示：Landlock 无独立 Network Namespace，代理模式仅提供白名单与 Token 注入，无法阻止恶意进程主动绕过 HTTP_PROXY 直连网络',
+    )
+  }
+
   const llArgs: string[] = [
     LANDLOCK_HELPER,
     '--ro', '/usr',
@@ -271,9 +299,22 @@ function buildLandlockInvocation(
     policy.readOnly ? '--ro' : '--rw', policy.workspaceDir,
     '--rw', scratchDir,
     '--rw', '/dev/null',
-    '--chdir', policy.workspaceDir,
-    '--', command, ...args,
   ]
+
+  if (proxySocketPath) {
+    llArgs.push(
+      '--ro', PROXY_BRIDGE,
+      '--rw', proxySocketPath,
+      '--chdir', policy.workspaceDir,
+      '--',
+      'python3', PROXY_BRIDGE,
+      '--sock', proxySocketPath,
+      '--',
+      command, ...args,
+    )
+  } else {
+    llArgs.push('--chdir', policy.workspaceDir, '--', command, ...args)
+  }
 
   return {
     bin: 'python3',
@@ -463,16 +504,34 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       ? options.quotaBackend
       : detectQuotaBackend()
 
+  // 若启用了代理模式，初始化阶段即 Fail-Closed 检查桥接脚本存在
+  if (typeof policy.network === 'object' && !existsSync(PROXY_BRIDGE)) {
+    throw new Error(`Fail-Closed 拦截：缺少沙箱代理桥接脚本 ${PROXY_BRIDGE}`)
+  }
+
   // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动
   const backend = selectBackendFailClosed(requested, policy, allowUnsafePlain, bwrapBin, quotaBackend)
 
-  function exec(command: string, args: string[] = []): Promise<ExecResult> {
+  async function exec(command: string, args: string[] = []): Promise<ExecResult> {
+    let runningProxy: RunningProxy | undefined
+    if (typeof policy.network === 'object') {
+      runningProxy = await startSandboxProxy(policy.network)
+    }
+
     let rawInvocation: Invocation
 
     if (backend === 'bwrap') {
-      rawInvocation = buildBwrapInvocation(command, args, policy, bwrapBin)
+      rawInvocation = buildBwrapInvocation(command, args, policy, bwrapBin, runningProxy?.socketPath)
     } else if (backend === 'landlock') {
-      rawInvocation = buildLandlockInvocation(command, args, policy)
+      rawInvocation = buildLandlockInvocation(command, args, policy, true, runningProxy?.socketPath)
+    } else if (runningProxy) {
+      rawInvocation = {
+        bin: 'python3',
+        argv: [PROXY_BRIDGE, '--sock', runningProxy.socketPath, '--', command, ...args],
+        tmpDir: '/tmp',
+        cwd: policy.workspaceDir,
+        cleanup: () => {},
+      }
     } else {
       rawInvocation = {
         bin: command,
@@ -504,7 +563,11 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         settled = true
         clearTimeout(timer)
         invocation.cleanup()
-        resolvePromise(result)
+        if (runningProxy) {
+          runningProxy.close().finally(() => resolvePromise(result))
+        } else {
+          resolvePromise(result)
+        }
       }
 
       const child = spawn(invocation.bin, invocation.argv, {

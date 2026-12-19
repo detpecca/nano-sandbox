@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { createSandbox, matchRunnerFailure } from './sandbox.ts'
 
 function expectBlocked(label: string, fn: () => void): void {
@@ -217,6 +219,65 @@ async function main() {
     exitCode: fileBoom.exitCode,
     output: fileBoom.stdout || fileBoom.stderr,
   })
+
+  console.log('\n====================================================')
+  console.log('实验 8：断网 Namespace + Unix Socket 穿墙审查代理 + 零凭据 Token 注入')
+  console.log('====================================================')
+  // 在宿主机起一个模拟上游 API 服务（完全离线可复现，打印收到的 Authorization 头）
+  const mockApi = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      ok: true,
+      path: req.url,
+      receivedAuthHeader: req.headers.authorization ?? null,
+    }))
+  })
+  await new Promise<void>((r) => mockApi.listen(0, '127.0.0.1', () => r()))
+  const apiPort = (mockApi.address() as AddressInfo).port
+
+  try {
+    const REAL_TOKEN = 'sk-real-secret-never-enters-sandbox'
+    const proxySandbox = createSandbox({
+      workspaceDir: repoDir,
+      network: {
+        allowedHosts: ['127.0.0.1'],
+        allowLoopback: true, // 仅用于本实验连接本地 mockApi（云元数据 169.254.169.254 与内网段仍被严禁）
+        injectHeaders: {
+          '127.0.0.1': { Authorization: `Bearer ${REAL_TOKEN}` },
+        },
+      },
+    })
+
+    // 1) 绕过 HTTP_PROXY 企图直连：因 --unshare-net 彻底断网，直连失败！
+    const directRes = await proxySandbox.exec('curl', [
+      '-sS', '--noproxy', '*', '--max-time', '2', `http://127.0.0.1:${apiPort}/direct`,
+    ])
+    console.log('  1) 试图绕过代理直连宿主机(独立 netns 阻断):', {
+      status: directRes.status,
+      stderr: directRes.stderr,
+    })
+
+    // 2) 走代理访问不在白名单的恶意网站 -> 403 拦截！
+    const evilRes = await proxySandbox.exec('curl', [
+      '-sS', '-i', '--max-time', '2', 'http://evil.example.com/steal',
+    ])
+    console.log('  2) 走代理访问恶意网站(白名单拦截):', evilRes.stdout.split('\r\n')[0], '|', evilRes.stdout.split('\r\n\r\n')[1])
+
+    // 3) 走代理尝试 SSRF 攻击云元数据服务 169.254.169.254 -> 403 拦截！
+    const ssrfRes = await proxySandbox.exec('curl', [
+      '-sS', '-i', '--max-time', '2', 'http://169.254.169.254/latest/meta-data/',
+    ])
+    console.log('  3) 走代理尝试 SSRF 云元数据(拦截):', ssrfRes.stdout.split('\r\n')[0], '|', ssrfRes.stdout.split('\r\n\r\n')[1])
+
+    // 4) 走代理访问白名单 API：沙箱内无真 Token，但服务端收到了宿主机代理动态注入的真 Token！
+    const authRes = await proxySandbox.exec('sh', [
+      '-c',
+      `echo "沙箱内环境变量含真Token吗? $(env | grep -c '${REAL_TOKEN}' || true)"; curl -sS http://127.0.0.1:${apiPort}/v1/data`,
+    ])
+    console.log('  4) 零凭据 Token 注入验证:\n    ' + authRes.stdout.replace(/\n/g, '\n    '))
+  } finally {
+    await new Promise<void>((r) => mockApi.close(() => r()))
+  }
 }
 
 main()

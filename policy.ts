@@ -8,14 +8,22 @@ import {
 } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import type { NetworkProxyConfig } from './proxy.ts'
 
 export type AccessMode = 'read' | 'write'
+export type NetworkPolicy = boolean | NetworkProxyConfig
 
 export interface PolicyInput {
   workspaceDir?: string
   readOnly?: boolean
   protectGit?: boolean
-  network?: boolean
+  /**
+   * 网络策略（默认 false 完全断网）：
+   * - false：彻底断网（--unshare-net）
+   * - true：放开直连网络（--share-net，不推荐用于不可信代码）
+   * - NetworkProxyConfig：彻底断直连网 + Unix Socket 穿墙 + 宿主机白名单审查 & Token 注入代理
+   */
+  network?: NetworkPolicy
   tmpfsSizeBytes?: number
   timeoutMs?: number
   /** stdout / stderr 各自的最大保留字节数（默认 64KB，防撑爆内存和 LLM 上下文） */
@@ -35,7 +43,7 @@ export interface SandboxPolicy {
   readonly workspaceDir: string
   readonly readOnly: boolean
   readonly protectGit: boolean
-  readonly network: boolean
+  readonly network: NetworkPolicy
   readonly tmpfsSizeBytes: number
   readonly timeoutMs: number
   readonly maxOutputBytes: number
@@ -151,7 +159,23 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const workspaceDir = prepareSafeWorkspace(input.workspaceDir ?? './workspace')
   const readOnly = input.readOnly ?? false
   const protectGit = input.protectGit ?? true
-  const network = input.network ?? false
+  const network: NetworkPolicy =
+    typeof input.network === 'object' && input.network !== null
+      ? Object.freeze({
+          allowedHosts: Object.freeze([...input.network.allowedHosts]),
+          injectHeaders: input.network.injectHeaders
+            ? Object.freeze(
+                Object.fromEntries(
+                  Object.entries(input.network.injectHeaders).map(([host, hdrs]) => [
+                    host,
+                    Object.freeze({ ...hdrs }),
+                  ]),
+                ),
+              )
+            : undefined,
+          allowLoopback: input.network.allowLoopback ?? false,
+        })
+      : (input.network ?? false)
   const tmpfsSizeBytes = input.tmpfsSizeBytes ?? 64 * 1024 * 1024
   const timeoutMs = input.timeoutMs ?? 3000
   const maxOutputBytes = Math.max(256, input.maxOutputBytes ?? 64 * 1024)
