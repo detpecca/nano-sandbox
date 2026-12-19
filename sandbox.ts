@@ -20,6 +20,8 @@ import type { RunningProxy } from './proxy.ts'
 import { isSeccompSupportedArch, writeTempSeccompFile } from './seccomp.ts'
 
 export type { OverlayDiff } from './overlay.ts'
+export type { GatewayPresetName, GatewayRoute, NetworkProxyConfig } from './proxy.ts'
+export { buildGatewayPreset, GATEWAY_PRESETS } from './proxy.ts'
 export { BLOCKED_SYSCALLS_X86_64 } from './seccomp.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'

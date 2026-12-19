@@ -43,7 +43,9 @@
     - 沙箱保持 `--unshare-all` **彻底断直连网**（连 `curl --noproxy '*'` 绕过代理也无法直连外网或宿主机端口，也不挂载 `/etc/resolv.conf` 防 DNS 隧道外泄）；
     - 宿主机启动零依赖审查代理（`proxy.ts`），监听临时 **Unix Domain Socket** 并将其作为唯一出口挂载进沙箱；沙箱内通过极简桥接脚本（`proxy-bridge.py`）将 `HTTP_PROXY` / `HTTPS_PROXY` 转发至该 socket；
     - **域名白名单 + 防 SSRF**：支持精确域名与 `*.domain` 子域通配，由宿主机统一解析 DNS 并拦截内网（`10/8`、`172.16/12`、`192.168/16`）、回环与云元数据（`169.254.169.254`）IP，支持 HTTP 转发与 HTTPS `CONNECT` 隧道；
-    - **零凭据 Token 注入（Secretless Sandbox）**：真 API Key / Token 只留在宿主机内存，当请求命中白名单域名时由宿主机代理在转发瞬间动态注入 `Authorization` 等请求头，沙箱内存与环境变量中**永不出现真密钥**。
+    - **零凭据 Token 注入（Secretless Sandbox）与 HTTPS 协议升级网关（`gateways`）**：
+      - 沙箱向本地虚拟域名（如 `http://github.sandbox.local/...`）发明文请求（仅走本机 Unix Socket，绝不触碰公网网卡），宿主机代理查路由表、校验 `allowedMethods`（如只放行 `GET` 拦截 `DELETE`）、覆盖注入真 Token 后，升级为标准 **`https://` TLS 加密连接**发往真实上游；
+      - 路由表遵循最小权限原则默认留空，按需配置；同时内置 `GATEWAY_PRESETS` / `buildGatewayPreset()` 主流服务预设（DeepSeek / OpenAI / Anthropic / GitHub）方便一行启用。
 - **OverlayFS 写时复制工作区（`overlay: true`，无需 root）**：
   - 基于 Linux 5.11+ 非特权 OverlayFS 与 `bwrap --overlay-src / --overlay`，将原项目作为只读底层（`lower`）、改动全部写入透明差异层（`upper`），零文件拷贝毫秒级启动；
   - `exec` 通道与进程内 `readFile` / `writeFile` / `editFile` 共享同一张透明差异层（识别 `0,0` Whiteout 删除墓碑，同时继续受 `.git` 只读锁保护）；
@@ -100,10 +102,10 @@ nano-sandbox/
 ├── sandbox.ts         # 核心沙箱工厂 createSandbox()（探测降级 + exec + 文件工具）
 ├── seccomp.ts         # 零依赖 Linux x86_64 Seccomp-BPF 黑名单字节码编译器
 ├── overlay.ts         # 无特权 OverlayFS 写时复制工作区（diff / rollback / commit）
-├── proxy.ts           # 宿主机审查与零凭据 Token 注入代理（监听 Unix Domain Socket）
+├── proxy.ts           # 宿主机审查、HTTPS 协议升级网关与零凭据 Token 注入代理
 ├── proxy-bridge.py    # 沙箱内零依赖 TCP -> Unix Socket 转发桥
 ├── landlock-exec.py   # 零依赖 Linux Landlock + Seccomp 加锁启动器（Python ctypes）
-├── demo.ts            # 全套越狱与安全一致性验证实验（10 大安全实验）
+├── demo.ts            # 全套越狱与安全一致性验证实验（11 大安全实验）
 ├── .gitignore
 └── README.md
 ```
@@ -132,19 +134,23 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 ## 代码使用示例
 
 ```ts
-import { createSandbox } from './sandbox.ts'
+import { buildGatewayPreset, createSandbox } from './sandbox.ts'
 
-// 创建一个带 OverlayFS 写时复制、.git 保护、Cgroups v2 配额与受控审查代理的沙箱
+// 创建一个带 OverlayFS 写时复制、.git 保护、Cgroups v2 配额与受控审查/协议升级网关的沙箱
 const sandbox = createSandbox({
   workspaceDir: '/tmp/my-project',
   readOnly: false,
   protectGit: true,
   overlay: true, // 所有改动落入透明差异层，支持 diff() / rollback() / commit()
   network: {
-    allowedHosts: ['pypi.org', '*.pythonhosted.org', 'api.example.com'],
-    injectHeaders: {
-      // 真 Token 只留在宿主机代理内存，绝不进入沙箱
-      'api.example.com': { Authorization: 'Bearer sk-real-secret' },
+    allowedHosts: ['pypi.org', '*.pythonhosted.org'],
+    // 本地 HTTPS 协议升级网关：沙箱访问 http://deepseek.sandbox.local 或 http://github.sandbox.local，
+    // 宿主机动态注入真 Token 后自动以标准 https:// TLS 发出（真密钥绝不进入沙箱）
+    gateways: {
+      ...buildGatewayPreset('deepseek', process.env.DEEPSEEK_API_KEY ?? ''),
+      ...buildGatewayPreset('github', process.env.GITHUB_TOKEN ?? '', {
+        allowedMethods: ['GET'], // 只读放行，拦截 POST/DELETE
+      }),
     },
   },
   // 若启用 Seccomp-BPF 高危系统调用过滤（默认 true）
@@ -187,16 +193,17 @@ try {
 3. **配额后端 `cgroup-v2` vs `rlimit` 差异**：
    - 在开启 `systemd` 的 Linux / WSL 2 上，自动启用无特权 **Cgroups v2**（`systemd-run --user --scope`），可对**整棵进程树总物理内存**与**最大进程数（防 Fork 炸弹）**精准封顶；
    - 在无 `systemd` 的容器环境中自动降级为 `rlimit`（`taskset + prlimit`），此时内存上限按单进程虚拟内存（`RLIMIT_AS`）计算，且无法安全限制单沙箱进程总数（因 `RLIMIT_NPROC` 按宿主机整个用户统计）。
-4. **代理模式与 HTTPS Header 注入边界**：
-   - 宿主机代理同时支持 HTTP 请求转发与 HTTPS `CONNECT` 域名白名单隧道；
-   - 对于端到端加密的 HTTPS `CONNECT` 隧道，正向代理在不做 TLS 中间人解密（MITM）时只能审查域名/IP 无法篡改密文中的 Header；若需对 HTTPS 上游进行零凭据 Token 注入，生产中通常让沙箱向本地代理发 `http://` 网关请求，由宿主机代理注入真 Token 后再以 `https://` 转发上游。
-   - 在降级到 `Landlock` 模式时，因缺少独立 Network Namespace，代理无法阻止恶意进程主动忽略 `HTTP_PROXY` 直连外网（强网络隔离需配合 `bwrap`）。
+4. **正向代理 vs HTTPS 协议升级网关**：
+   - 正向 HTTPS `CONNECT` 隧道端到端加密，仅审查目标域名/IP 而不修改密文 Header；
+   - 若需向真实 `https://` 上游注入真 Token 或做 HTTP 方法级拦截（如仅允许 `GET`），请使用 `network.gateways`（或 `buildGatewayPreset()`），让沙箱通过本机 Unix Socket 访问 `http://<virtualHost>`，由宿主机注入真凭据并升级为标准 TLS `https://` 发出。
+   - 在降级到 `Landlock` 模式时，因缺少独立 Network Namespace，代理无法阻止恶意进程主动忽略 `HTTP_PROXY` 直连外网（强网络隔离需配合 `bwrap`；在 `network: false` 纯断网模式下则已通过 Seccomp 参数过滤拦截 `AF_INET`/`AF_INET6`）。
 
 ---
 
 ## 演进记录
 
-- **v1.0**（当前）：新增零依赖 Seccomp-BPF 高危系统调用黑名单编译器（`seccomp.ts`），同时覆盖 `bwrap --seccomp` 与 `Landlock` 后端，并在 Landlock + `network: false` 下通过参数级过滤拦截 `AF_INET`/`AF_INET6` 实现内核级断网，集齐 Linux 沙箱四大核心内核原语（Namespaces + Landlock + Cgroups v2 + Seccomp）。
+- **v1.1**（当前）：新增 HTTPS 协议升级网关（`network.gateways`，明文经本机 Unix Socket 进入宿主机，注入真 Token 并升级为标准 HTTPS TLS 发出，支持 `allowedMethods` 方法级审查与 `buildGatewayPreset()` 主流服务按需预设）。
+- **v1.0**：新增零依赖 Seccomp-BPF 高危系统调用黑名单编译器（`seccomp.ts`），同时覆盖 `bwrap --seccomp` 与 `Landlock` 后端，并在 Landlock + `network: false` 下通过参数级过滤拦截 `AF_INET`/`AF_INET6` 实现内核级断网，集齐 Linux 沙箱四大核心内核原语（Namespaces + Landlock + Cgroups v2 + Seccomp）。
 - **v0.9**：新增无特权 Linux OverlayFS 写时复制工作区（`overlay.ts`，支持 `diff()` / `rollback()` 一键还原 / `commit()` 确认落盘 / `dispose()`，与进程内文件工具共享同一差异层且严格 Fail-Closed）。
 - **v0.8**：新增受控网络代理模式（`proxy.ts` + `proxy-bridge.py`），实现 `--unshare-net` 彻底断直连网 + Unix Domain Socket 穿墙 + 域名白名单 + 防 SSRF + 零凭据 Token 动态注入。
 - **v0.7**：新增无特权 Cgroups v2 整组配额（`systemd-run --user --scope`，支持 `MemoryMax` + `MemorySwapMax=0` 拦截多进程内存叠加炸弹、`TasksMax` 防 Fork 炸弹、`CPUQuota`），无 `systemd` 环境自动降级 `rlimit`。

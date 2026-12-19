@@ -177,13 +177,32 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const network: NetworkPolicy =
     typeof input.network === 'object' && input.network !== null
       ? Object.freeze({
-          allowedHosts: Object.freeze([...input.network.allowedHosts]),
+          allowedHosts: Object.freeze([...(input.network.allowedHosts ?? [])]),
           injectHeaders: input.network.injectHeaders
             ? Object.freeze(
                 Object.fromEntries(
                   Object.entries(input.network.injectHeaders).map(([host, hdrs]) => [
                     host,
                     Object.freeze({ ...hdrs }),
+                  ]),
+                ),
+              )
+            : undefined,
+          gateways: input.network.gateways
+            ? Object.freeze(
+                Object.fromEntries(
+                  Object.entries(input.network.gateways).map(([virtualHost, route]) => [
+                    virtualHost,
+                    Object.freeze({
+                      upstream: route.upstream,
+                      injectHeaders: route.injectHeaders
+                        ? Object.freeze({ ...route.injectHeaders })
+                        : undefined,
+                      allowedMethods: route.allowedMethods
+                        ? Object.freeze([...route.allowedMethods])
+                        : undefined,
+                      insecureSkipVerify: route.insecureSkipVerify ?? false,
+                    }),
                   ]),
                 ),
               )

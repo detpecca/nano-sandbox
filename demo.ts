@@ -1,7 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import type { AddressInfo } from 'node:net'
-import { createSandbox, matchRunnerFailure } from './sandbox.ts'
+import type { TLSSocket } from 'node:tls'
+import { buildGatewayPreset, createSandbox, matchRunnerFailure } from './sandbox.ts'
 
 function expectBlocked(label: string, fn: () => void): void {
   try {
@@ -366,6 +369,73 @@ async function main() {
     ].join('\n'),
   ])
   console.log('  2) Landlock 降级 + network:false (Seccomp 参数级内核断网):\n    ' + seccompLandlockNet.stdout.replace(/\n/g, '\n    '))
+
+  console.log('\n====================================================')
+  console.log('实验 11：HTTPS 协议升级网关（明文入 -> 宿主机注入真 Token 升级真 HTTPS + 方法级审查）')
+  console.log('====================================================')
+  const tlsDir = mkdtempSync('/tmp/nano-tls-')
+  const keyPath = `${tlsDir}/key.pem`
+  const certPath = `${tlsDir}/cert.pem`
+  spawnSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048',
+    '-keyout', keyPath, '-out', certPath,
+    '-days', '1', '-nodes', '-subj', '/CN=127.0.0.1',
+  ], { stdio: 'ignore' })
+
+  const mockHttpsApi = createHttpsServer(
+    { key: readFileSync(keyPath), cert: readFileSync(certPath) },
+    (req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        ok: true,
+        tlsEncrypted: Boolean((req.socket as TLSSocket).encrypted),
+        method: req.method,
+        path: req.url,
+        receivedAuthHeader: req.headers.authorization ?? null,
+      }))
+    },
+  )
+  await new Promise<void>((r) => mockHttpsApi.listen(0, '127.0.0.1', () => r()))
+  const httpsPort = (mockHttpsApi.address() as AddressInfo).port
+
+  try {
+    // 展示主流预设用法（生产中只需一行 buildGatewayPreset('github', process.env.GITHUB_TOKEN)）
+    const examplePreset = buildGatewayPreset('deepseek', 'sk-demo-example')
+    console.log('  0) 主流预设路由示例:', Object.keys(examplePreset)[0], '->', examplePreset['deepseek.sandbox.local'].upstream)
+
+    const gwSandbox = createSandbox({
+      workspaceDir: repoDir,
+      network: {
+        allowLoopback: true,
+        gateways: {
+          'github.sandbox.local': {
+            upstream: `https://127.0.0.1:${httpsPort}`,
+            injectHeaders: { Authorization: 'Bearer ghp_real_secret_only_on_host' },
+            allowedMethods: ['GET'], // 只读 API：禁止沙箱发 POST/DELETE 删仓库！
+            insecureSkipVerify: true, // 仅因本实验使用本地自签证书
+          },
+        },
+      },
+    })
+
+    // 1) 沙箱发明文 HTTP + 假占位符 Token -> 宿主机覆盖注入真 Token 并升级真 HTTPS TLS！
+    const getRes = await gwSandbox.exec('curl', [
+      '-sS',
+      '-H', 'Authorization: Bearer dummy-placeholder-inside-sandbox',
+      'http://github.sandbox.local/repos/demo/nano-sandbox',
+    ])
+    console.log('  1) GET 经网关升级为真 HTTPS + 真 Token 覆盖假占位符:\n    ' + getRes.stdout)
+
+    // 2) 沙箱试图发 DELETE 删仓库 -> 宿主机网关在方法级直接 405 拦截！
+    const delRes = await gwSandbox.exec('curl', [
+      '-sS', '-i', '-X', 'DELETE',
+      'http://github.sandbox.local/repos/demo/nano-sandbox',
+    ])
+    console.log('  2) DELETE 被网关方法级拦截:', delRes.stdout.split('\r\n')[0], '|', delRes.stdout.split('\r\n\r\n')[1])
+  } finally {
+    await new Promise<void>((r) => mockHttpsApi.close(() => r()))
+    rmSync(tlsDir, { recursive: true, force: true })
+  }
 }
 
 main()
