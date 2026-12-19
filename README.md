@@ -44,6 +44,11 @@
     - 宿主机启动零依赖审查代理（`proxy.ts`），监听临时 **Unix Domain Socket** 并将其作为唯一出口挂载进沙箱；沙箱内通过极简桥接脚本（`proxy-bridge.py`）将 `HTTP_PROXY` / `HTTPS_PROXY` 转发至该 socket；
     - **域名白名单 + 防 SSRF**：支持精确域名与 `*.domain` 子域通配，由宿主机统一解析 DNS 并拦截内网（`10/8`、`172.16/12`、`192.168/16`）、回环与云元数据（`169.254.169.254`）IP，支持 HTTP 转发与 HTTPS `CONNECT` 隧道；
     - **零凭据 Token 注入（Secretless Sandbox）**：真 API Key / Token 只留在宿主机内存，当请求命中白名单域名时由宿主机代理在转发瞬间动态注入 `Authorization` 等请求头，沙箱内存与环境变量中**永不出现真密钥**。
+- **OverlayFS 写时复制工作区（`overlay: true`，无需 root）**：
+  - 基于 Linux 5.11+ 非特权 OverlayFS 与 `bwrap --overlay-src / --overlay`，将原项目作为只读底层（`lower`）、改动全部写入透明差异层（`upper`），零文件拷贝毫秒级启动；
+  - `exec` 通道与进程内 `readFile` / `writeFile` / `editFile` 共享同一张透明差异层（识别 `0,0` Whiteout 删除墓碑，同时继续受 `.git` 只读锁保护）；
+  - 提供交易式工作区操作：`diff()` 审查所有 `added`/`modified`/`deleted`、`rollback()` 一键撕掉差异层瞬间还原、`commit()` 审核满意后确认落盘、`dispose()` 清理临时层（自动处理 `work/work` `000` 权限目录）；
+  - 遵循 **Fail-Closed**：开启 `overlay: true` 时若当前环境不支持 `bwrap` OverlayFS，直接拒绝启动，绝不悄悄退化为直接修改原项目。
 - **沙箱故障识别与进程防崩溃**：
   - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
   - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
@@ -57,9 +62,10 @@
                 │   SandboxPolicy (policy.ts)  │  ← 单一事实来源
                 │  - workspaceDir (真实物理路径) │
                 │  - readOnly / protectGit     │
+                │  - overlay (写时复制 CoW)     │
                 │  - network / timeoutMs       │
                 │  - maxOutputBytes (输出截断)  │
-                │  - CPU / 内存 / 单文件硬配额   │
+                │  - CPU / 内存 / 进程数硬配额   │
                 │  - assertPathAccess()        │
                 └──────────────┬───────────────┘
                                │
@@ -69,11 +75,12 @@
   (sandbox.ts)                               readFile / writeFile / editFile
    ├─ 初始化真实配置探针 (Fail-Closed)          └─ 每次读写先过 assertPathAccess()
    ├─ 环境清洗 + 有界输出截断 + error 兜底         ├─ 穿透软链 & 悬空软链
-   ├─ 硬件配额: Cgroups v2 优先 → rlimit 降级     ├─ 校验工作区边界
-   ├─ 审查代理: --unshare-net + UDS 穿墙          └─ 校验 readOnly & .git 保护
-   │   └─ proxy.ts (白名单 + 防 SSRF + 注入 Token)
+   ├─ 硬件配额: Cgroups v2 优先 → rlimit 降级     ├─ 校验工作区边界 / readOnly / .git
+   ├─ 审查代理: --unshare-net + UDS 穿墙          └─ overlay 模式共用同一差异层 upper
+   │   └─ proxy.ts (白名单 + 防 SSRF + 注入 Token)        │
+   ├─ 交易式工作区: overlay.ts (diff/rollback/commit) ◄──┘
    ├─ RunnerFailureRule 区分沙箱故障/业务失败
-   ├─ Tier 1: bwrap (Namespaces + tmpfs)
+   ├─ Tier 1: bwrap (Namespaces + OverlayFS + tmpfs)
    ├─ Tier 2: landlock-exec.py (无 UserNS)
    └─ Tier 3: plain (仅 allowUnsafePlain 启用)
 ```
@@ -86,10 +93,11 @@
 nano-sandbox/
 ├── policy.ts          # 单一事实来源：SandboxPolicy 与路径安全守卫
 ├── sandbox.ts         # 核心沙箱工厂 createSandbox()（探测降级 + exec + 文件工具）
+├── overlay.ts         # 无特权 OverlayFS 写时复制工作区（diff / rollback / commit）
 ├── proxy.ts           # 宿主机审查与零凭据 Token 注入代理（监听 Unix Domain Socket）
 ├── proxy-bridge.py    # 沙箱内零依赖 TCP -> Unix Socket 转发桥
 ├── landlock-exec.py   # 零依赖 Linux Landlock 系统调用加锁启动器（Python ctypes）
-├── demo.ts            # 全套越狱与安全一致性验证实验（8 大安全实验）
+├── demo.ts            # 全套越狱与安全一致性验证实验（9 大安全实验）
 ├── .gitignore
 └── README.md
 ```
@@ -120,11 +128,12 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 ```ts
 import { createSandbox } from './sandbox.ts'
 
-// 创建一个可写工作区、保护 .git、带 Cgroups v2 硬配额与“断直连网 + 审查/注入代理”的沙箱
+// 创建一个带 OverlayFS 写时复制、.git 保护、Cgroups v2 配额与受控审查代理的沙箱
 const sandbox = createSandbox({
   workspaceDir: '/tmp/my-project',
   readOnly: false,
   protectGit: true,
+  overlay: true, // 所有改动落入透明差异层，支持 diff() / rollback() / commit()
   network: {
     allowedHosts: ['pypi.org', '*.pythonhosted.org', 'api.example.com'],
     injectHeaders: {
@@ -140,14 +149,21 @@ const sandbox = createSandbox({
   maxFileSizeBytes: 32 * 1024 * 1024, // 单文件写入上限 32MB
 })
 
-// 通道 1：受控执行命令（status 明确区分 ok / command_failed / timeout / sandbox_failed）
-const res = await sandbox.exec('sh', ['-c', 'ls -la'])
-console.log(res.status, res.backend, res.stdout)
+try {
+  // 通道 1：受控执行命令（status 明确区分 ok / command_failed / timeout / sandbox_failed）
+  const res = await sandbox.exec('sh', ['-c', 'ls -la'])
+  console.log(res.status, res.backend, res.stdout)
 
-// 通道 2：与 exec 共享同一份策略的进程内文件工具
-sandbox.writeFile('hello.txt', 'hello nano-sandbox\n')
-console.log(sandbox.readFile('hello.txt'))
-sandbox.editFile('hello.txt', 'hello', 'hi')
+  // 通道 2：与 exec 共享同一份策略和同一张 Overlay 透明差异层的进程内文件工具
+  sandbox.writeFile('hello.txt', 'hello nano-sandbox\n')
+  sandbox.editFile('hello.txt', 'hello', 'hi')
+
+  // 审查改动：不满意一键 rollback()，满意再 commit() 落盘
+  console.log(sandbox.diff())
+  sandbox.rollback() // 或 sandbox.commit()
+} finally {
+  sandbox.dispose()
+}
 ```
 
 ---
@@ -172,7 +188,8 @@ sandbox.editFile('hello.txt', 'hello', 'hi')
 
 ## 演进记录
 
-- **v0.8**（当前）：新增受控网络代理模式（`proxy.ts` + `proxy-bridge.py`），实现 `--unshare-net` 彻底断直连网 + Unix Domain Socket 穿墙 + 域名白名单 + 防 SSRF + 零凭据 Token 动态注入。
+- **v0.9**（当前）：新增无特权 Linux OverlayFS 写时复制工作区（`overlay.ts`，支持 `diff()` / `rollback()` 一键还原 / `commit()` 确认落盘 / `dispose()`，与进程内文件工具共享同一差异层且严格 Fail-Closed）。
+- **v0.8**：新增受控网络代理模式（`proxy.ts` + `proxy-bridge.py`），实现 `--unshare-net` 彻底断直连网 + Unix Domain Socket 穿墙 + 域名白名单 + 防 SSRF + 零凭据 Token 动态注入。
 - **v0.7**：新增无特权 Cgroups v2 整组配额（`systemd-run --user --scope`，支持 `MemoryMax` + `MemorySwapMax=0` 拦截多进程内存叠加炸弹、`TasksMax` 防 Fork 炸弹、`CPUQuota`），无 `systemd` 环境自动降级 `rlimit`。
 - **v0.6**：新增有界输出截断（`maxOutputBytes` + `stdoutTruncated`/`stderrTruncated`）与无特权硬件资源配额（`taskset` 限 CPU 核数 + `prlimit` 限内存/CPU 时间/单文件写入上限）。
 - **v0.5**：新增真实配置启动探针与默认 Fail-Closed 保护（`allowUnsafePlain` 显式授权才允许 `plain`）、`RunnerFailureRule` 区分沙箱故障与业务失败（`ExecStatus`），修复 `child.on('error')` 缺失导致的进程崩溃风险。

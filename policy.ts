@@ -18,6 +18,12 @@ export interface PolicyInput {
   readOnly?: boolean
   protectGit?: boolean
   /**
+   * 启用 Linux 原生 OverlayFS 写时复制（Copy-on-Write）工作区（默认 false）：
+   * 所有修改落到独立透明差异层（upper），原项目（lower）纹丝不动；
+   * 支持 diff() 审查变更、rollback() 一键还原、commit() 确认落盘。
+   */
+  overlay?: boolean
+  /**
    * 网络策略（默认 false 完全断网）：
    * - false：彻底断网（--unshare-net）
    * - true：放开直连网络（--share-net，不推荐用于不可信代码）
@@ -43,6 +49,7 @@ export interface SandboxPolicy {
   readonly workspaceDir: string
   readonly readOnly: boolean
   readonly protectGit: boolean
+  readonly overlay: boolean
   readonly network: NetworkPolicy
   readonly tmpfsSizeBytes: number
   readonly timeoutMs: number
@@ -159,6 +166,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const workspaceDir = prepareSafeWorkspace(input.workspaceDir ?? './workspace')
   const readOnly = input.readOnly ?? false
   const protectGit = input.protectGit ?? true
+  const overlay = input.overlay ?? false
   const network: NetworkPolicy =
     typeof input.network === 'object' && input.network !== null
       ? Object.freeze({
@@ -220,6 +228,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     workspaceDir,
     readOnly,
     protectGit,
+    overlay,
     network,
     tmpfsSizeBytes,
     timeoutMs,

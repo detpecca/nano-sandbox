@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createSandbox, matchRunnerFailure } from './sandbox.ts'
@@ -277,6 +277,57 @@ async function main() {
     console.log('  4) 零凭据 Token 注入验证:\n    ' + authRes.stdout.replace(/\n/g, '\n    '))
   } finally {
     await new Promise<void>((r) => mockApi.close(() => r()))
+  }
+
+  console.log('\n====================================================')
+  console.log('实验 9：OverlayFS 写时复制工作区（diff / rollback 一键还原 / commit 落盘）')
+  console.log('====================================================')
+  const ovRepo = '/tmp/nano-sandbox-overlay-repo'
+  rmSync(ovRepo, { recursive: true, force: true })
+  mkdirSync(`${ovRepo}/.git`, { recursive: true })
+  writeFileSync(`${ovRepo}/main.ts`, 'export const answer = 42\n')
+  writeFileSync(`${ovRepo}/obsolete.ts`, 'export const old = true\n')
+  writeFileSync(`${ovRepo}/.git/HEAD`, 'ref: refs/heads/main\n')
+
+  // Fail-Closed 验证：overlay 模式拒绝降级至 landlock
+  expectBlocked('overlay 模式拒绝降级到 landlock', () => {
+    createSandbox({ workspaceDir: ovRepo, overlay: true, backend: 'landlock' })
+  })
+
+  const ovSandbox = createSandbox({
+    workspaceDir: ovRepo,
+    overlay: true,
+    protectGit: true,
+  })
+
+  try {
+    // 1) 在透明描图纸上同时用 exec 和进程内 writeFile/editFile 大胆试改
+    await ovSandbox.exec('sh', ['-c', 'rm obsolete.ts && echo "from bash" > bash-created.txt'])
+    ovSandbox.editFile('main.ts', 'answer = 42', 'answer = 999')
+    ovSandbox.writeFile('fs-created.txt', 'from writeFile\n')
+
+    // 两条通道看到的是同一个合并视图
+    const inSandboxMain = await ovSandbox.exec('sh', ['-c', 'cat main.ts; cat fs-created.txt'])
+    console.log('  1) 沙箱内合并视图(exec 看到 writeFile/editFile 的改动):\n    ' + inSandboxMain.stdout.replace(/\n/g, '\n    '))
+    console.log('     进程内 readFile 看到 exec 创建的文件:', ovSandbox.readFile('bash-created.txt').trim())
+    console.log('  2) diff() 变更清单:', ovSandbox.diff())
+
+    // 原项目纹丝不动！
+    console.log('  3) 原项目此时纹丝不动 -> main.ts:', readFileSync(`${ovRepo}/main.ts`, 'utf-8').trim(), '| obsolete.ts 仍在?', existsSync(`${ovRepo}/obsolete.ts`))
+
+    // 4) 一键 rollback() 还原工作区！
+    ovSandbox.rollback()
+    console.log('  4) rollback() 一键还原后 -> diff():', ovSandbox.diff(), '| 沙箱内 main.ts:', ovSandbox.readFile('main.ts').trim())
+
+    // 5) 满意后再次修改并 commit() 确认落盘！
+    ovSandbox.editFile('main.ts', 'answer = 42', 'answer = 100')
+    await ovSandbox.exec('sh', ['-c', 'rm obsolete.ts && echo "final feature" > feature.ts'])
+    const committed = ovSandbox.commit()
+    console.log('  5) commit() 已落盘变更:', committed)
+    console.log('     落盘后原项目 -> main.ts:', readFileSync(`${ovRepo}/main.ts`, 'utf-8').trim(), '| obsolete.ts 还在?', existsSync(`${ovRepo}/obsolete.ts`), '| feature.ts 存在?', existsSync(`${ovRepo}/feature.ts`))
+    console.log('     commit 后透明纸自动清空 -> diff():', ovSandbox.diff())
+  } finally {
+    ovSandbox.dispose()
   }
 }
 

@@ -7,12 +7,16 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createOverlayWorkspace } from './overlay.ts'
+import type { OverlayDiff, OverlayWorkspace } from './overlay.ts'
 import { createPolicy } from './policy.ts'
 import type { PolicyInput, SandboxPolicy } from './policy.ts'
 import { startSandboxProxy } from './proxy.ts'
 import type { RunningProxy } from './proxy.ts'
+
+export type { OverlayDiff } from './overlay.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
 export type QuotaBackend = 'cgroup-v2' | 'rlimit'
@@ -52,10 +56,15 @@ export interface Sandbox {
   readonly quotaBackend: QuotaBackend
   /** 通道 1：在内核隔离沙箱中执行外部命令（bwrap / Landlock / plain） */
   exec(command: string, args?: string[]): Promise<ExecResult>
-  /** 通道 2：进程内受控文件工具，与 exec 共享同一份 SandboxPolicy */
+  /** 通道 2：进程内受控文件工具，与 exec 共享同一份 SandboxPolicy（及同一张 Overlay 透明纸） */
   readFile(targetPath: string): string
   writeFile(targetPath: string, content: string): void
   editFile(targetPath: string, oldText: string, newText: string): void
+  /** OverlayFS 交易式工作区方法（需开启 overlay: true） */
+  diff(): OverlayDiff
+  rollback(): void
+  commit(): OverlayDiff
+  dispose(): void
 }
 
 interface Invocation {
@@ -203,6 +212,7 @@ function buildBwrapInvocation(
   policy: SandboxPolicy,
   bwrapBin: string,
   proxySocketPath?: string,
+  overlay?: OverlayWorkspace,
 ): Invocation {
   const bwrapArgs: string[] = [
     '--ro-bind', '/usr', '/usr',
@@ -216,8 +226,17 @@ function buildBwrapInvocation(
     '--proc', '/proc',
     '--size', String(policy.tmpfsSizeBytes),
     '--tmpfs', '/tmp',
-    policy.readOnly ? '--ro-bind' : '--bind', policy.workspaceDir, '/workspace',
   ]
+
+  if (overlay && !policy.readOnly) {
+    // OverlayFS 写时复制：原项目只读底层 + 透明差异层 upper，原项目纹丝不动！
+    bwrapArgs.push(
+      '--overlay-src', overlay.lowerDir,
+      '--overlay', overlay.upperDir, overlay.workDir, '/workspace',
+    )
+  } else {
+    bwrapArgs.push(policy.readOnly ? '--ro-bind' : '--bind', policy.workspaceDir, '/workspace')
+  }
 
   // 嵌套只读挂载锁死 .git：内部文件只读 (EROFS)，目录挂载点本身无法 rm/mv (EBUSY)
   if (!policy.readOnly && policy.protectGit) {
@@ -417,6 +436,7 @@ function runStartupProbe(
   policy: SandboxPolicy,
   bwrapBin: string,
   quotaBackend: QuotaBackend,
+  overlay?: OverlayWorkspace,
 ): ProbeResult {
   if (backend === 'landlock' && !existsSync(LANDLOCK_HELPER)) {
     return { ok: false, reason: `缺少 Landlock 启动器: ${LANDLOCK_HELPER}` }
@@ -424,7 +444,7 @@ function runStartupProbe(
 
   const rawInv =
     backend === 'bwrap'
-      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin)
+      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin, undefined, overlay)
       : buildLandlockInvocation('/usr/bin/true', [], policy, false)
   const inv = wrapWithResourceLimits(rawInv, policy, quotaBackend)
 
@@ -454,7 +474,24 @@ function selectBackendFailClosed(
   allowUnsafePlain: boolean,
   bwrapBin: string,
   quotaBackend: QuotaBackend,
+  overlay?: OverlayWorkspace,
 ): SandboxBackend {
+  // OverlayFS 依赖 Mount Namespace (bwrap)，绝不允许静默降级成直接修改原项目！
+  if (policy.overlay) {
+    if (requested !== 'auto' && requested !== 'bwrap') {
+      throw new Error(
+        `Fail-Closed 拦截：overlay: true 仅支持 bwrap 后端，禁止降级至 ${requested}（防止直接篡改原项目）`,
+      )
+    }
+    const bwrapProbe = runStartupProbe('bwrap', policy, bwrapBin, quotaBackend, overlay)
+    if (!bwrapProbe.ok) {
+      throw new Error(
+        `Fail-Closed 拦截：OverlayFS 启动探针未通过，拒绝退化为直接修改原项目 (${bwrapProbe.reason})`,
+      )
+    }
+    return 'bwrap'
+  }
+
   if (requested === 'plain') {
     if (!allowUnsafePlain) {
       throw new Error(
@@ -509,8 +546,23 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     throw new Error(`Fail-Closed 拦截：缺少沙箱代理桥接脚本 ${PROXY_BRIDGE}`)
   }
 
-  // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动
-  const backend = selectBackendFailClosed(requested, policy, allowUnsafePlain, bwrapBin, quotaBackend)
+  const overlay = policy.overlay ? createOverlayWorkspace(policy.workspaceDir) : undefined
+
+  // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动（并回收已建的 overlay 临时目录）
+  let backend: SandboxBackend
+  try {
+    backend = selectBackendFailClosed(
+      requested,
+      policy,
+      allowUnsafePlain,
+      bwrapBin,
+      quotaBackend,
+      overlay,
+    )
+  } catch (err) {
+    overlay?.dispose()
+    throw err
+  }
 
   async function exec(command: string, args: string[] = []): Promise<ExecResult> {
     let runningProxy: RunningProxy | undefined
@@ -521,7 +573,14 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     let rawInvocation: Invocation
 
     if (backend === 'bwrap') {
-      rawInvocation = buildBwrapInvocation(command, args, policy, bwrapBin, runningProxy?.socketPath)
+      rawInvocation = buildBwrapInvocation(
+        command,
+        args,
+        policy,
+        bwrapBin,
+        runningProxy?.socketPath,
+        overlay,
+      )
     } else if (backend === 'landlock') {
       rawInvocation = buildLandlockInvocation(command, args, policy, true, runningProxy?.socketPath)
     } else if (runningProxy) {
@@ -674,22 +733,40 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
 
   function readFile(targetPath: string): string {
     const safePath = policy.assertPathAccess(targetPath, 'read')
+    if (overlay) {
+      return overlay.readOverlayFile(relative(policy.workspaceDir, safePath))
+    }
     return readFileSync(safePath, 'utf-8')
   }
 
   function writeFile(targetPath: string, content: string): void {
     const safePath = policy.assertPathAccess(targetPath, 'write')
+    if (overlay) {
+      overlay.writeOverlayFile(relative(policy.workspaceDir, safePath), content)
+      return
+    }
     mkdirSync(dirname(safePath), { recursive: true })
     writeFileSync(safePath, content, 'utf-8')
   }
 
   function editFile(targetPath: string, oldText: string, newText: string): void {
     const safePath = policy.assertPathAccess(targetPath, 'write')
+    if (overlay) {
+      overlay.editOverlayFile(relative(policy.workspaceDir, safePath), oldText, newText)
+      return
+    }
     const current = readFileSync(safePath, 'utf-8')
     if (!current.includes(oldText)) {
       throw new Error(`editFile 失败：在 ${targetPath} 中找不到要替换的文本`)
     }
     writeFileSync(safePath, current.replace(oldText, newText), 'utf-8')
+  }
+
+  function requireOverlay(method: string): OverlayWorkspace {
+    if (!overlay) {
+      throw new Error(`${method}() 需要开启 overlay: true 才能使用`)
+    }
+    return overlay
   }
 
   return {
@@ -700,5 +777,9 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     readFile,
     writeFile,
     editFile,
+    diff: () => requireOverlay('diff').diff(),
+    rollback: () => requireOverlay('rollback').rollback(),
+    commit: () => requireOverlay('commit').commit(),
+    dispose: () => overlay?.dispose(),
   }
 }
