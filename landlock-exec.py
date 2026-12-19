@@ -25,7 +25,9 @@ SYS_LANDLOCK_RESTRICT_SELF = 446
 
 LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
 LANDLOCK_RULE_PATH_BENEATH = 1
+PR_SET_SECCOMP = 22
 PR_SET_NO_NEW_PRIVS = 38
+SECCOMP_MODE_FILTER = 2
 
 # Landlock 文件系统访问权限位掩码（ABI v1 ~ v3）
 FS_EXECUTE     = 1 << 0
@@ -50,6 +52,31 @@ FS_FILE_RO = FS_EXECUTE | FS_READ_FILE
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 libc.syscall.restype = ctypes.c_long
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [
+        ("len", ctypes.c_ushort),
+        ("filter", ctypes.c_void_p),
+    ]
+
+
+def apply_seccomp_bpf(bpf_bytes: bytes) -> None:
+    """加载由 seccomp.ts 生成的 cBPF 字节码到当前进程内核过滤器（调用前须已设置 NO_NEW_PRIVS）"""
+    if len(bpf_bytes) == 0 or len(bpf_bytes) % 8 != 0:
+        raise OSError(22, f"无效的 Seccomp BPF 字节码长度: {len(bpf_bytes)}")
+    buf = ctypes.create_string_buffer(bpf_bytes, len(bpf_bytes))
+    fprog = SockFprog(len=len(bpf_bytes) // 8, filter=ctypes.addressof(buf))
+    ret = libc.prctl(
+        ctypes.c_int(PR_SET_SECCOMP),
+        ctypes.c_ulong(SECCOMP_MODE_FILTER),
+        ctypes.byref(fprog),
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+    )
+    if ret != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_SECCOMP) 失败: {os.strerror(err)}")
 
 
 def probe_landlock_abi() -> int:
@@ -152,6 +179,7 @@ def main() -> None:
     ro_paths: list[str] = []
     rw_paths: list[str] = []
     chdir: str | None = None
+    seccomp_bpf_path: str | None = None
     cmd: list[str] = []
 
     i = 0
@@ -165,6 +193,9 @@ def main() -> None:
         elif args[i] == "--chdir" and i + 1 < len(args):
             chdir = args[i + 1]
             i += 2
+        elif args[i] == "--seccomp-bpf" and i + 1 < len(args):
+            seccomp_bpf_path = args[i + 1]
+            i += 2
         elif args[i] == "--":
             cmd = args[i + 1 :]
             break
@@ -176,10 +207,22 @@ def main() -> None:
         print("缺少要执行的命令（请在 -- 后提供）", file=sys.stderr)
         sys.exit(2)
 
+    # 先把 BPF 字节码读入内存，再扣上 Landlock 文件锁（避免读文件被自己的 Landlock 拦住）
+    seccomp_bytes: bytes | None = None
+    if seccomp_bpf_path:
+        try:
+            with open(seccomp_bpf_path, "rb") as f:
+                seccomp_bytes = f.read()
+        except OSError as exc:
+            print(f"[landlock-runner] 读取 Seccomp BPF 失败: {exc}", file=sys.stderr)
+            sys.exit(125)
+
     try:
         apply_landlock(ro_paths, rw_paths)
         if chdir:
             os.chdir(chdir)
+        if seccomp_bytes is not None:
+            apply_seccomp_bpf(seccomp_bytes)
     except OSError as exc:
         print(f"[landlock-runner] 沙箱初始化失败: {exc}", file=sys.stderr)
         sys.exit(125)

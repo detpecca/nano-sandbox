@@ -49,6 +49,10 @@
   - `exec` 通道与进程内 `readFile` / `writeFile` / `editFile` 共享同一张透明差异层（识别 `0,0` Whiteout 删除墓碑，同时继续受 `.git` 只读锁保护）；
   - 提供交易式工作区操作：`diff()` 审查所有 `added`/`modified`/`deleted`、`rollback()` 一键撕掉差异层瞬间还原、`commit()` 审核满意后确认落盘、`dispose()` 清理临时层（自动处理 `work/work` `000` 权限目录）；
   - 遵循 **Fail-Closed**：开启 `overlay: true` 时若当前环境不支持 `bwrap` OverlayFS，直接拒绝启动，绝不悄悄退化为直接修改原项目。
+- **Seccomp-BPF 系统调用黑名单过滤（`seccomp: true`，默认开启，零依赖）**：
+  - `seccomp.ts` 纯手工编译 Linux x86_64 原生 cBPF 字节码（首先校验 `AUDIT_ARCH_X86_64` 防 32 位 `int 0x80` 兼容层绕过），同时赋能 `bwrap --seccomp 3` 与 `landlock-exec.py`；
+  - 默认封禁 24 个高危逃逸与跨进程窃密系统调用（`ptrace`、`process_vm_readv/writev`、`bpf`、`io_uring_setup`、`userfaultfd`、`mount`、`unshare`、`setns`、`keyctl`、`open_by_handle_at`、`init_module`、`kexec_load`、`reboot` 等），命中统一返回 `EPERM`，绝不误伤 `sh` / `python` / `node` / `git` / `curl`；
+  - **Landlock 降级补强**：在无 Network Namespace 的 `Landlock` 模式且 `network: false` 时，自动追加参数级 BPF 规则拦截 `socket(AF_INET)` 与 `socket(AF_INET6)`（放行 `AF_UNIX`），在降级环境下依然实现**内核级彻底断网**。
 - **沙箱故障识别与进程防崩溃**：
   - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
   - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
@@ -63,8 +67,8 @@
                 │  - workspaceDir (真实物理路径) │
                 │  - readOnly / protectGit     │
                 │  - overlay (写时复制 CoW)     │
-                │  - network / timeoutMs       │
-                │  - maxOutputBytes (输出截断)  │
+                │  - network / seccomp         │
+                │  - timeoutMs / maxOutputBytes│
                 │  - CPU / 内存 / 进程数硬配额   │
                 │  - assertPathAccess()        │
                 └──────────────┬───────────────┘
@@ -76,12 +80,13 @@
    ├─ 初始化真实配置探针 (Fail-Closed)          └─ 每次读写先过 assertPathAccess()
    ├─ 环境清洗 + 有界输出截断 + error 兜底         ├─ 穿透软链 & 悬空软链
    ├─ 硬件配额: Cgroups v2 优先 → rlimit 降级     ├─ 校验工作区边界 / readOnly / .git
-   ├─ 审查代理: --unshare-net + UDS 穿墙          └─ overlay 模式共用同一差异层 upper
+   ├─ 系统调用锁: seccomp.ts (cBPF 高危黑名单)    └─ overlay 模式共用同一差异层 upper
+   ├─ 审查代理: --unshare-net + UDS 穿墙                 │
    │   └─ proxy.ts (白名单 + 防 SSRF + 注入 Token)        │
    ├─ 交易式工作区: overlay.ts (diff/rollback/commit) ◄──┘
    ├─ RunnerFailureRule 区分沙箱故障/业务失败
    ├─ Tier 1: bwrap (Namespaces + OverlayFS + tmpfs)
-   ├─ Tier 2: landlock-exec.py (无 UserNS)
+   ├─ Tier 2: landlock-exec.py (无 UserNS + Seccomp 断网)
    └─ Tier 3: plain (仅 allowUnsafePlain 启用)
 ```
 
@@ -93,11 +98,12 @@
 nano-sandbox/
 ├── policy.ts          # 单一事实来源：SandboxPolicy 与路径安全守卫
 ├── sandbox.ts         # 核心沙箱工厂 createSandbox()（探测降级 + exec + 文件工具）
+├── seccomp.ts         # 零依赖 Linux x86_64 Seccomp-BPF 黑名单字节码编译器
 ├── overlay.ts         # 无特权 OverlayFS 写时复制工作区（diff / rollback / commit）
 ├── proxy.ts           # 宿主机审查与零凭据 Token 注入代理（监听 Unix Domain Socket）
 ├── proxy-bridge.py    # 沙箱内零依赖 TCP -> Unix Socket 转发桥
-├── landlock-exec.py   # 零依赖 Linux Landlock 系统调用加锁启动器（Python ctypes）
-├── demo.ts            # 全套越狱与安全一致性验证实验（9 大安全实验）
+├── landlock-exec.py   # 零依赖 Linux Landlock + Seccomp 加锁启动器（Python ctypes）
+├── demo.ts            # 全套越狱与安全一致性验证实验（10 大安全实验）
 ├── .gitignore
 └── README.md
 ```
@@ -141,6 +147,8 @@ const sandbox = createSandbox({
       'api.example.com': { Authorization: 'Bearer sk-real-secret' },
     },
   },
+  // 若启用 Seccomp-BPF 高危系统调用过滤（默认 true）
+  seccomp: true,
   timeoutMs: 3000,
   maxOutputBytes: 64 * 1024,          // stdout/stderr 各最多保留 64KB
   maxCpuCores: 1,                     // 最多使用 1 个 CPU 核心
@@ -188,7 +196,8 @@ try {
 
 ## 演进记录
 
-- **v0.9**（当前）：新增无特权 Linux OverlayFS 写时复制工作区（`overlay.ts`，支持 `diff()` / `rollback()` 一键还原 / `commit()` 确认落盘 / `dispose()`，与进程内文件工具共享同一差异层且严格 Fail-Closed）。
+- **v1.0**（当前）：新增零依赖 Seccomp-BPF 高危系统调用黑名单编译器（`seccomp.ts`），同时覆盖 `bwrap --seccomp` 与 `Landlock` 后端，并在 Landlock + `network: false` 下通过参数级过滤拦截 `AF_INET`/`AF_INET6` 实现内核级断网，集齐 Linux 沙箱四大核心内核原语（Namespaces + Landlock + Cgroups v2 + Seccomp）。
+- **v0.9**：新增无特权 Linux OverlayFS 写时复制工作区（`overlay.ts`，支持 `diff()` / `rollback()` 一键还原 / `commit()` 确认落盘 / `dispose()`，与进程内文件工具共享同一差异层且严格 Fail-Closed）。
 - **v0.8**：新增受控网络代理模式（`proxy.ts` + `proxy-bridge.py`），实现 `--unshare-net` 彻底断直连网 + Unix Domain Socket 穿墙 + 域名白名单 + 防 SSRF + 零凭据 Token 动态注入。
 - **v0.7**：新增无特权 Cgroups v2 整组配额（`systemd-run --user --scope`，支持 `MemoryMax` + `MemorySwapMax=0` 拦截多进程内存叠加炸弹、`TasksMax` 防 Fork 炸弹、`CPUQuota`），无 `systemd` 环境自动降级 `rlimit`。
 - **v0.6**：新增有界输出截断（`maxOutputBytes` + `stdoutTruncated`/`stderrTruncated`）与无特权硬件资源配额（`taskset` 限 CPU 核数 + `prlimit` 限内存/CPU 时间/单文件写入上限）。

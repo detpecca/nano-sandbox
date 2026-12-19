@@ -42,6 +42,12 @@ export interface PolicyInput {
   maxFileSizeBytes?: number
   /** 限制沙箱内最大进程/线程总数（默认 64，Cgroups v2 下通过 TasksMax 防 Fork 炸弹） */
   maxProcesses?: number
+  /**
+   * 启用 Seccomp-BPF 高危系统调用黑名单过滤（默认 true）：
+   * 拦截 ptrace / bpf / io_uring / mount / unshare / keyctl 等高危调用；
+   * 在 Landlock 降级且 network: false 时，额外按参数拦截 socket(AF_INET/AF_INET6) 实现内核级断网。
+   */
+  seccomp?: boolean
   extraEnv?: Record<string, string>
 }
 
@@ -58,6 +64,7 @@ export interface SandboxPolicy {
   readonly memoryLimitBytes: number
   readonly maxFileSizeBytes: number
   readonly maxProcesses: number
+  readonly seccomp: boolean
   readonly extraEnv?: Readonly<Record<string, string>>
   /**
    * 进程内工具（readFile / writeFile / editFile）统一调用的路径守卫。
@@ -192,6 +199,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const memoryLimitBytes = Math.max(16 * 1024 * 1024, input.memoryLimitBytes ?? 512 * 1024 * 1024)
   const maxFileSizeBytes = Math.max(1024 * 1024, input.maxFileSizeBytes ?? 32 * 1024 * 1024)
   const maxProcesses = Math.max(8, Math.floor(input.maxProcesses ?? 64))
+  const seccomp = input.seccomp ?? true
   const extraEnv = input.extraEnv ? Object.freeze({ ...input.extraEnv }) : undefined
 
   const gitDir = join(workspaceDir, '.git')
@@ -237,6 +245,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     memoryLimitBytes,
     maxFileSizeBytes,
     maxProcesses,
+    seccomp,
     extraEnv,
     assertPathAccess,
   })

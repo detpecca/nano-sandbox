@@ -1,8 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process'
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -15,8 +17,10 @@ import { createPolicy } from './policy.ts'
 import type { PolicyInput, SandboxPolicy } from './policy.ts'
 import { startSandboxProxy } from './proxy.ts'
 import type { RunningProxy } from './proxy.ts'
+import { isSeccompSupportedArch, writeTempSeccompFile } from './seccomp.ts'
 
 export type { OverlayDiff } from './overlay.ts'
+export { BLOCKED_SYSCALLS_X86_64 } from './seccomp.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
 export type QuotaBackend = 'cgroup-v2' | 'rlimit'
@@ -73,6 +77,8 @@ interface Invocation {
   tmpDir: string
   cwd?: string
   hostEnv?: Record<string, string>
+  /** 若存在，作为第 4 个 stdio (fd 3) 透传给 bwrap --seccomp 3 */
+  seccompFd?: number
   cleanup: () => void
 }
 
@@ -254,6 +260,28 @@ function buildBwrapInvocation(
     '--unsetenv', 'XDG_RUNTIME_DIR',
   )
 
+  // Seccomp-BPF 高危系统调用黑名单（通过 fd 3 传给 bwrap --seccomp 3）
+  // 注：bwrap 的断网已由 --unshare-net 彻底保证，此处不拦截沙箱内回环 AF_INET 以兼容代理桥接
+  let seccompFd: number | undefined
+  let cleanupSeccomp = () => {}
+  if (policy.seccomp && isSeccompSupportedArch()) {
+    const bpf = writeTempSeccompFile({ blockInetSockets: false })
+    seccompFd = openSync(bpf.filePath, 'r')
+    let fdClosed = false
+    cleanupSeccomp = () => {
+      if (!fdClosed && seccompFd !== undefined) {
+        fdClosed = true
+        try {
+          closeSync(seccompFd)
+        } catch {
+          // 忽略已关闭
+        }
+      }
+      bpf.cleanup()
+    }
+    bwrapArgs.push('--seccomp', '3')
+  }
+
   if (policy.network === true) {
     // 完全放开直连网络（仅在显式 network: true 时启用）
     bwrapArgs.push(
@@ -278,7 +306,7 @@ function buildBwrapInvocation(
     bwrapArgs.push('--', command, ...args)
   }
 
-  return { bin: bwrapBin, argv: bwrapArgs, tmpDir: '/tmp', cleanup: () => {} }
+  return { bin: bwrapBin, argv: bwrapArgs, tmpDir: '/tmp', seccompFd, cleanup: cleanupSeccomp }
 }
 
 // ==========================================
@@ -320,6 +348,16 @@ function buildLandlockInvocation(
     '--rw', '/dev/null',
   ]
 
+  // Landlock 降级模式叠加 Seccomp-BPF：
+  // 1) 封禁 ptrace/bpf/io_uring/mount/unshare 等 24 个高危系统调用
+  // 2) 当 network === false 时，按参数拦截 socket(AF_INET/AF_INET6)，补齐无 Network Namespace 的断网短板！
+  let cleanupSeccomp = () => {}
+  if (policy.seccomp && isSeccompSupportedArch()) {
+    const bpf = writeTempSeccompFile({ blockInetSockets: policy.network === false })
+    llArgs.push('--seccomp-bpf', bpf.filePath)
+    cleanupSeccomp = bpf.cleanup
+  }
+
   if (proxySocketPath) {
     llArgs.push(
       '--ro', PROXY_BRIDGE,
@@ -339,7 +377,10 @@ function buildLandlockInvocation(
     bin: 'python3',
     argv: llArgs,
     tmpDir: scratchDir,
-    cleanup: () => rmSync(scratchDir, { recursive: true, force: true }),
+    cleanup: () => {
+      cleanupSeccomp()
+      rmSync(scratchDir, { recursive: true, force: true })
+    },
   }
 }
 
@@ -451,6 +492,7 @@ function runStartupProbe(
   try {
     const res = spawnSync(inv.bin, inv.argv, {
       env: { ...buildSafeEnv(inv.tmpDir, policy.extraEnv), ...inv.hostEnv },
+      stdio: inv.seccompFd !== undefined ? ['ignore', 'pipe', 'pipe', inv.seccompFd] : ['ignore', 'pipe', 'pipe'],
       encoding: 'utf-8',
       timeout: 2000,
     })
@@ -632,6 +674,10 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       const child = spawn(invocation.bin, invocation.argv, {
         env: { ...buildSafeEnv(invocation.tmpDir, policy.extraEnv), ...invocation.hostEnv },
         cwd: invocation.cwd,
+        stdio:
+          invocation.seccompFd !== undefined
+            ? ['pipe', 'pipe', 'pipe', invocation.seccompFd]
+            : ['pipe', 'pipe', 'pipe'],
         detached: true,
       })
 

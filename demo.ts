@@ -329,6 +329,43 @@ async function main() {
   } finally {
     ovSandbox.dispose()
   }
+
+  console.log('\n====================================================')
+  console.log('实验 10：Seccomp-BPF 黑名单系统调用过滤（bwrap + Landlock 内核级断网）')
+  console.log('====================================================')
+  const syscallProbePy = [
+    'import ctypes, os',
+    'libc = ctypes.CDLL("libc.so.6", use_errno=True)',
+    'libc.syscall.restype = ctypes.c_long',
+    'for name, nr, args in [',
+    '  ("ptrace", 101, (0, 0, 0, 0)),',
+    '  ("bpf", 321, (0, 0, 0)),',
+    '  ("io_uring_setup", 425, (1, 0)),',
+    '  ("unshare", 272, (0x10000000,)),',
+    '  ("keyctl", 250, (0, 0, 0, 0, 0)),',
+    ']:',
+    '  ret = libc.syscall(nr, *args)',
+    '  err = ctypes.get_errno()',
+    '  print(f"{name:15s} -> ret={ret}, errno={err} ({os.strerror(err)})")',
+  ].join('\n')
+
+  const seccompBwrap = await rwSandbox.exec('python3', ['-c', syscallProbePy])
+  console.log('  1) bwrap + Seccomp-BPF 高危调用全拦截:\n    ' + seccompBwrap.stdout.replace(/\n/g, '\n    '))
+
+  const seccompLandlockNet = await llSandbox.exec('python3', [
+    '-c',
+    [
+      'import socket',
+      'for label, fam in [("AF_INET (IPv4)", socket.AF_INET), ("AF_INET6 (IPv6)", socket.AF_INET6), ("AF_UNIX (本地)", socket.AF_UNIX)]:',
+      '  try:',
+      '    s = socket.socket(fam, socket.SOCK_STREAM)',
+      '    s.close()',
+      '    print(f"{label:16s} -> ALLOWED")',
+      '  except OSError as e:',
+      '    print(f"{label:16s} -> BLOCKED (errno={e.errno}: {e.strerror})")',
+    ].join('\n'),
+  ])
+  console.log('  2) Landlock 降级 + network:false (Seccomp 参数级内核断网):\n    ' + seccompLandlockNet.stdout.replace(/\n/g, '\n    '))
 }
 
 main()
