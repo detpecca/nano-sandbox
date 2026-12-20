@@ -55,6 +55,10 @@
   - `seccomp.ts` 纯手工编译 Linux x86_64 原生 cBPF 字节码（首先校验 `AUDIT_ARCH_X86_64` 防 32 位 `int 0x80` 兼容层绕过），同时赋能 `bwrap --seccomp 3` 与 `landlock-exec.py`；
   - 默认封禁 24 个高危逃逸与跨进程窃密系统调用（`ptrace`、`process_vm_readv/writev`、`bpf`、`io_uring_setup`、`userfaultfd`、`mount`、`unshare`、`setns`、`keyctl`、`open_by_handle_at`、`init_module`、`kexec_load`、`reboot` 等），命中统一返回 `EPERM`，绝不误伤 `sh` / `python` / `node` / `git` / `curl`；
   - **Landlock 降级补强**：在无 Network Namespace 的 `Landlock` 模式且 `network: false` 时，自动追加参数级 BPF 规则拦截 `socket(AF_INET)` 与 `socket(AF_INET6)`（放行 `AF_UNIX`），在降级环境下依然实现**内核级彻底断网**。
+- **Pi Coding Agent 扩展集成（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`）**：
+  - **两栖运行**：Linux / WSL 原生运行 Pi 时零延迟直连 `sandbox.ts`；**Windows 原生运行 Pi 时自动通过 1 个长驻 WSL 2 JSON-RPC 守护进程（NDJSON over stdio）驱动 Linux 内核沙箱**，享受“Hyper-V 轻量虚拟机 + `bwrap`/Cgroups v2/Seccomp/OverlayFS”双重隔离；
+  - 无缝接管 Pi 内置 `bash` / `read` / `write` / `edit` 工具与 `!命令`（保留原生 TUI 语法高亮、彩色 Diff 与图片预览，支持实时流式 `onData` 与按 `Esc` 跨虚拟机秒杀进程组）；
+  - 底部状态栏实时显示护甲状态，内置 6 个斜杠命令控制面板（含 Overlay 未提交改动防呆确认）。
 - **沙箱故障识别与进程防崩溃**：
   - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
   - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
@@ -105,6 +109,9 @@ nano-sandbox/
 ├── proxy.ts           # 宿主机审查、HTTPS 协议升级网关与零凭据 Token 注入代理
 ├── proxy-bridge.py    # 沙箱内零依赖 TCP -> Unix Socket 转发桥
 ├── landlock-exec.py   # 零依赖 Linux Landlock + Seccomp 加锁启动器（Python ctypes）
+├── rpc-server.ts      # 长驻 NDJSON over stdio 沙箱服务端（供 Windows 跨 WSL 2 调用）
+├── wsl-client.ts      # 两栖统一客户端（Windows 自动桥接 WSL 2，Linux 本地直连）
+├── pi-extension.ts    # Pi Coding Agent 扩展入口（接管 4 大工具 + !命令 + 斜杠控制面板）
 ├── demo.ts            # 全套越狱与安全一致性验证实验（11 大安全实验）
 ├── .gitignore
 └── README.md
@@ -128,6 +135,22 @@ node demo.ts
 ```bash
 wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 ```
+
+### 作为 Pi Coding Agent 扩展使用（Windows 与 Linux 通吃！）
+
+无需离开 Windows，直接在任意项目目录启动 Pi 并加载 `pi-extension.ts`：
+```bash
+pi -e D:/StopTheWorld/nano-sandbox/pi-extension.ts
+```
+*(若希望所有项目自动启用，可在 `~/.pi/agent/settings.json` 的 `"extensions"` 数组中添加该路径；WSL 默认发行版为 `Ubuntu`，可通过环境变量 `NANO_SANDBOX_WSL_DISTRO` 指定。)*
+
+加载后默认启用：**直接写工作区 + `.git` 只读锁死 + 彻底断网 + Cgroups v2 配额 + Seccomp-BPF**，并在 Pi 内提供 6 个斜杠命令：
+- `/sandbox`：查看当前隔离后端、硬件配额与模式状态
+- `/sandbox-ro`：一键切换工作区只读模式（查代码/审计专用）
+- `/sandbox-overlay`：一键开关 OverlayFS 透明描图纸模式（存在未提交改动时自动弹窗防呆）
+- `/sandbox-diff`：查看透明纸上未落盘的 `added` / `modified` / `deleted` 清单
+- `/sandbox-rollback`：弹窗确认后一键撕掉透明纸，瞬间还原工作区
+- `/sandbox-commit`：弹窗确认后将透明纸改动落盘回原项目
 
 ---
 
@@ -202,7 +225,8 @@ try {
 
 ## 演进记录
 
-- **v1.1**（当前）：新增 HTTPS 协议升级网关（`network.gateways`，明文经本机 Unix Socket 进入宿主机，注入真 Token 并升级为标准 HTTPS TLS 发出，支持 `allowedMethods` 方法级审查与 `buildGatewayPreset()` 主流服务按需预设）。
+- **v1.2**（当前）：正式封装为 Pi Coding Agent 两栖扩展（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`），补齐流式 `onData`、`AbortSignal` 中断强杀与原始 `Buffer` 读写；Windows 宿主机 Pi 自动通过长驻 WSL 2 守护进程驱动 Linux 内核沙箱，接管 `bash`/`read`/`write`/`edit` 与 `!命令`，内置状态栏与 6 个斜杠命令控制面板。
+- **v1.1**：新增 HTTPS 协议升级网关（`network.gateways`，明文经本机 Unix Socket 进入宿主机，注入真 Token 并升级为标准 HTTPS TLS 发出，支持 `allowedMethods` 方法级审查与 `buildGatewayPreset()` 主流服务按需预设）。
 - **v1.0**：新增零依赖 Seccomp-BPF 高危系统调用黑名单编译器（`seccomp.ts`），同时覆盖 `bwrap --seccomp` 与 `Landlock` 后端，并在 Landlock + `network: false` 下通过参数级过滤拦截 `AF_INET`/`AF_INET6` 实现内核级断网，集齐 Linux 沙箱四大核心内核原语（Namespaces + Landlock + Cgroups v2 + Seccomp）。
 - **v0.9**：新增无特权 Linux OverlayFS 写时复制工作区（`overlay.ts`，支持 `diff()` / `rollback()` 一键还原 / `commit()` 确认落盘 / `dispose()`，与进程内文件工具共享同一差异层且严格 Fail-Closed）。
 - **v0.8**：新增受控网络代理模式（`proxy.ts` + `proxy-bridge.py`），实现 `--unshare-net` 彻底断直连网 + Unix Domain Socket 穿墙 + 域名白名单 + 防 SSRF + 零凭据 Token 动态注入。

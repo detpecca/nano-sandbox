@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process'
 import {
+  accessSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,7 +28,16 @@ export { BLOCKED_SYSCALLS_X86_64 } from './seccomp.ts'
 
 export type SandboxBackend = 'bwrap' | 'landlock' | 'plain'
 export type QuotaBackend = 'cgroup-v2' | 'rlimit'
-export type ExecStatus = 'ok' | 'command_failed' | 'timeout' | 'sandbox_failed'
+export type ExecStatus = 'ok' | 'command_failed' | 'timeout' | 'aborted' | 'sandbox_failed'
+
+export interface ExecOptions {
+  /** 实时流式输出回调（合并推送 stdout 与 stderr，供 Pi TUI 实时滚动显示） */
+  onData?: (chunk: Buffer) => void
+  /** 外部中断信号（如用户在 Pi 按下 Esc，触发后立即整组强杀进程） */
+  signal?: AbortSignal
+  /** 单次命令超时覆盖（毫秒），未传时使用 policy.timeoutMs */
+  timeoutMs?: number
+}
 
 export interface SandboxOptions extends PolicyInput {
   backend?: 'auto' | SandboxBackend
@@ -52,6 +63,7 @@ export interface ExecResult {
   stdoutTruncated: boolean
   stderrTruncated: boolean
   timedOut: boolean
+  aborted: boolean
   /** 仅当 status === 'sandbox_failed' 时有值，明确告知这是沙箱基础设施故障而非业务报错 */
   sandboxError?: string
 }
@@ -60,10 +72,13 @@ export interface Sandbox {
   readonly policy: SandboxPolicy
   readonly backend: SandboxBackend
   readonly quotaBackend: QuotaBackend
-  /** 通道 1：在内核隔离沙箱中执行外部命令（bwrap / Landlock / plain） */
-  exec(command: string, args?: string[]): Promise<ExecResult>
+  /** 通道 1：在内核隔离沙箱中执行外部命令（支持流式输出 onData 与 AbortSignal 强杀） */
+  exec(command: string, args?: string[], execOptions?: ExecOptions): Promise<ExecResult>
   /** 通道 2：进程内受控文件工具，与 exec 共享同一份 SandboxPolicy（及同一张 Overlay 透明纸） */
   readFile(targetPath: string): string
+  readFileBuffer(targetPath: string): Buffer
+  access(targetPath: string, mode?: 'read' | 'write'): void
+  mkdir(targetPath: string): void
   writeFile(targetPath: string, content: string): void
   editFile(targetPath: string, oldText: string, newText: string): void
   /** OverlayFS 交易式工作区方法（需开启 overlay: true） */
@@ -423,9 +438,10 @@ function wrapWithResourceLimits(
   inv: Invocation,
   policy: SandboxPolicy,
   quotaBackend: QuotaBackend,
+  effectiveTimeoutMs = policy.timeoutMs,
 ): Invocation {
   const cpuList = policy.maxCpuCores === 1 ? '0' : `0-${policy.maxCpuCores - 1}`
-  const cpuTimeSec = Math.max(1, Math.ceil(policy.timeoutMs / 1000) * policy.maxCpuCores)
+  const cpuTimeSec = Math.max(1, Math.ceil(effectiveTimeoutMs / 1000) * policy.maxCpuCores)
 
   if (quotaBackend === 'cgroup-v2') {
     const runtimeDir = getUserRuntimeDir()
@@ -608,7 +624,33 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     throw err
   }
 
-  async function exec(command: string, args: string[] = []): Promise<ExecResult> {
+  async function exec(
+    command: string,
+    args: string[] = [],
+    execOptions: ExecOptions = {},
+  ): Promise<ExecResult> {
+    const abortSignal = execOptions.signal
+    if (abortSignal?.aborted) {
+      return {
+        status: 'aborted',
+        backend,
+        quotaBackend,
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+        aborted: true,
+      }
+    }
+
+    const effectiveTimeoutMs =
+      execOptions.timeoutMs && execOptions.timeoutMs > 0
+        ? execOptions.timeoutMs
+        : policy.timeoutMs
+
     let runningProxy: RunningProxy | undefined
     if (typeof policy.network === 'object') {
       runningProxy = await startSandboxProxy(policy.network)
@@ -646,32 +688,14 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     }
 
     // 统一在最外层套上硬件资源配额（优先 Cgroups v2 整组配额，无 systemd 时降级 rlimit）
-    const invocation = wrapWithResourceLimits(rawInvocation, policy, quotaBackend)
+    const invocation = wrapWithResourceLimits(rawInvocation, policy, quotaBackend, effectiveTimeoutMs)
 
     return new Promise((resolvePromise) => {
       const stdoutCollector = createBoundedCollector(policy.maxOutputBytes)
       const stderrCollector = createBoundedCollector(policy.maxOutputBytes)
       let timedOut = false
+      let aborted = false
       let settled = false
-
-      const timer = setTimeout(() => {
-        timedOut = true
-        if (child.pid) {
-          killProcessGroup(child.pid)
-        }
-      }, policy.timeoutMs)
-
-      const finish = (result: ExecResult) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        invocation.cleanup()
-        if (runningProxy) {
-          runningProxy.close().finally(() => resolvePromise(result))
-        } else {
-          resolvePromise(result)
-        }
-      }
 
       const child = spawn(invocation.bin, invocation.argv, {
         env: { ...buildSafeEnv(invocation.tmpDir, policy.extraEnv), ...invocation.hostEnv },
@@ -682,6 +706,41 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             : ['pipe', 'pipe', 'pipe'],
         detached: true,
       })
+
+      const onAbort = () => {
+        aborted = true
+        if (child.pid) {
+          killProcessGroup(child.pid)
+        }
+      }
+
+      if (abortSignal) {
+        if (abortSignal.aborted) {
+          onAbort()
+        } else {
+          abortSignal.addEventListener('abort', onAbort, { once: true })
+        }
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        if (child.pid) {
+          killProcessGroup(child.pid)
+        }
+      }, effectiveTimeoutMs)
+
+      const finish = (result: ExecResult) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        abortSignal?.removeEventListener('abort', onAbort)
+        invocation.cleanup()
+        if (runningProxy) {
+          runningProxy.close().finally(() => resolvePromise(result))
+        } else {
+          resolvePromise(result)
+        }
+      }
 
       // 关键修复：必须监听 error 事件，防止 ENOENT/EACCES 变成未捕获异常崩掉主进程
       child.on('error', (err) => {
@@ -698,6 +757,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             stdoutTruncated: out.truncated,
             stderrTruncated: false,
             timedOut: false,
+            aborted: false,
           })
           return
         }
@@ -713,21 +773,41 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           stdoutTruncated: out.truncated,
           stderrTruncated: false,
           timedOut: false,
+          aborted: false,
           sandboxError: `沙箱进程启动失败 (${invocation.bin}): ${err.message}`,
         })
       })
 
       child.stdout.on('data', (chunk: Buffer) => {
+        execOptions.onData?.(chunk)
         stdoutCollector.push(chunk)
       })
 
       child.stderr.on('data', (chunk: Buffer) => {
+        execOptions.onData?.(chunk)
         stderrCollector.push(chunk)
       })
 
       child.on('close', (code, signal) => {
         const out = stdoutCollector.finish()
         const err = stderrCollector.finish()
+
+        if (aborted) {
+          finish({
+            status: 'aborted',
+            backend,
+            quotaBackend,
+            exitCode: code,
+            signal,
+            stdout: out.text,
+            stderr: err.text,
+            stdoutTruncated: out.truncated,
+            stderrTruncated: err.truncated,
+            timedOut: false,
+            aborted: true,
+          })
+          return
+        }
 
         if (timedOut) {
           finish({
@@ -741,6 +821,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             stdoutTruncated: out.truncated,
             stderrTruncated: err.truncated,
             timedOut: true,
+            aborted: false,
           })
           return
         }
@@ -758,6 +839,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
             stdoutTruncated: out.truncated,
             stderrTruncated: err.truncated,
             timedOut: false,
+            aborted: false,
             sandboxError,
           })
           return
@@ -774,17 +856,41 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           stdoutTruncated: out.truncated,
           stderrTruncated: err.truncated,
           timedOut: false,
+          aborted: false,
         })
       })
     })
   }
 
-  function readFile(targetPath: string): string {
+  function readFileBuffer(targetPath: string): Buffer {
     const safePath = policy.assertPathAccess(targetPath, 'read')
     if (overlay) {
-      return overlay.readOverlayFile(relative(policy.workspaceDir, safePath))
+      return overlay.readOverlayBuffer(relative(policy.workspaceDir, safePath))
     }
-    return readFileSync(safePath, 'utf-8')
+    return readFileSync(safePath)
+  }
+
+  function readFile(targetPath: string): string {
+    return readFileBuffer(targetPath).toString('utf-8')
+  }
+
+  function access(targetPath: string, mode: 'read' | 'write' = 'read'): void {
+    const safePath = policy.assertPathAccess(targetPath, mode)
+    if (overlay) {
+      overlay.accessOverlay(relative(policy.workspaceDir, safePath))
+      return
+    }
+    const flags = mode === 'write' ? fsConstants.R_OK | fsConstants.W_OK : fsConstants.R_OK
+    accessSync(safePath, flags)
+  }
+
+  function mkdir(targetPath: string): void {
+    const safePath = policy.assertPathAccess(targetPath, 'write')
+    if (overlay) {
+      overlay.mkdirOverlay(relative(policy.workspaceDir, safePath))
+      return
+    }
+    mkdirSync(safePath, { recursive: true })
   }
 
   function writeFile(targetPath: string, content: string): void {
@@ -823,6 +929,9 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     quotaBackend,
     exec,
     readFile,
+    readFileBuffer,
+    access,
+    mkdir,
     writeFile,
     editFile,
     diff: () => requireOverlay('diff').diff(),

@@ -30,6 +30,9 @@ export interface OverlayWorkspace {
   commit(): OverlayDiff
   dispose(): void
   readOverlayFile(relPath: string): string
+  readOverlayBuffer(relPath: string): Buffer
+  accessOverlay(relPath: string): void
+  mkdirOverlay(relPath: string): void
   writeOverlayFile(relPath: string, content: string): void
   editOverlayFile(relPath: string, oldText: string, newText: string): void
 }
@@ -211,16 +214,51 @@ export function createOverlayWorkspace(lowerDir: string): OverlayWorkspace {
     forceRemoveDir(rootDir)
   }
 
-  function readOverlayFile(relPath: string): string {
+  function readOverlayBuffer(relPath: string): Buffer {
     ensureActive()
     if (isDeletedInUpper(relPath)) {
-      throw new Error(`ENOENT: 文件已在 OverlayFS 沙箱中被删除 (${relPath})`)
+      const err = new Error(`ENOENT: 文件已在 OverlayFS 沙箱中被删除 (${relPath})`) as NodeJS.ErrnoException
+      err.code = 'ENOENT'
+      throw err
     }
     const uPath = join(upperDir, relPath)
     if (existsSync(uPath)) {
-      return readFileSync(uPath, 'utf-8')
+      return readFileSync(uPath)
     }
-    return readFileSync(join(lowerDir, relPath), 'utf-8')
+    return readFileSync(join(lowerDir, relPath))
+  }
+
+  function readOverlayFile(relPath: string): string {
+    return readOverlayBuffer(relPath).toString('utf-8')
+  }
+
+  function accessOverlay(relPath: string): void {
+    ensureActive()
+    if (isDeletedInUpper(relPath)) {
+      const err = new Error(`ENOENT: 文件已在 OverlayFS 沙箱中被删除 (${relPath})`) as NodeJS.ErrnoException
+      err.code = 'ENOENT'
+      throw err
+    }
+    const uPath = join(upperDir, relPath)
+    if (existsSync(uPath) || existsSync(join(lowerDir, relPath))) {
+      return
+    }
+    const err = new Error(`ENOENT: 文件不存在 (${relPath})`) as NodeJS.ErrnoException
+    err.code = 'ENOENT'
+    throw err
+  }
+
+  function mkdirOverlay(relPath: string): void {
+    ensureActive()
+    const segments = relPath.split('/').filter(Boolean)
+    let acc = upperDir
+    for (const seg of segments) {
+      acc = join(acc, seg)
+      if (isWhiteout(acc)) {
+        unlinkSync(acc)
+      }
+    }
+    mkdirSync(join(upperDir, relPath), { recursive: true })
   }
 
   function writeOverlayFile(relPath: string, content: string): void {
@@ -256,6 +294,9 @@ export function createOverlayWorkspace(lowerDir: string): OverlayWorkspace {
     commit,
     dispose,
     readOverlayFile,
+    readOverlayBuffer,
+    accessOverlay,
+    mkdirOverlay,
     writeOverlayFile,
     editOverlayFile,
   }
