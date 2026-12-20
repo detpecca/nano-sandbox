@@ -2,6 +2,15 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.3.0] - 2026-04-20
+
+### Added
+- **沙箱一键暂停/恢复开关 (`/sandbox-off` / `/sandbox-on`)**：弹窗确认后可临时切回宿主机直跑（方便需要 `git push` 等宿主机操作时使用），底部状态栏同步亮起 `⚠ nano-sandbox [PAUSED - direct host]`，随时 `/sandbox-on` 一键穿回盔甲。
+- **动态网络白名单命令 (`/sandbox-net`)**：内置 `dev` / `github` / `python` / `npm` 常用白名单预设，支持 `/sandbox-net preset dev`、`/sandbox-net allow <hosts...>`、`/sandbox-net off` 实时开合网络小窗。
+- **`.git` 只读保护热开关 (`/sandbox-git`)**：一键在 `.git🔒` 与 `.git🔓` 间切换。
+- **宿主机配置文件支持 (`config.ts` + `/sandbox-init-config`)**：自动加载 `~/.pi/agent/nano-sandbox.json` 与 `<project>/.pi/nano-sandbox.json`，支持 `${env:VAR_NAME}` 动态引用宿主机环境变量（真密钥不落盘、不进沙箱）。
+- **外部 Node 运行时自动只读挂载**：当宿主机 Node 安装在 `/usr` 外（如 `~/.local/node`、`nvm`）时，自动只读挂载到 `/opt/node` 并加入沙箱 `PATH`，不暴露 `$HOME` 其他目录。
+
 ## [1.2.0] - 2026-04-20
 
 ### Added

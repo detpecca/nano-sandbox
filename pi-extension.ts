@@ -1,16 +1,26 @@
 /**
- * nano-sandbox Pi Extension（第 3 关：接管 4 大核心工具 + !命令 + 状态栏）
+ * nano-sandbox Pi Coding Agent Extension (v1.3)
  *
- * 默认策略：
+ * 默认安全策略：
  * - 工作区直接可写（overlay: false，.git 目录自动只读锁死，宿主机其他盘/目录彻底隐身）
- * - 默认彻底断网（network: false）
+ * - 默认彻底断网（network: false，可通过 ~/.pi/agent/nano-sandbox.json 或 /sandbox-net 动态放行）
  * - Windows 上自动通过长驻 WSL 2 守护进程运行 bwrap + Cgroups v2 + Seccomp-BPF；
  *   Linux / WSL 上零延迟本地直连运行。
  *
- * 加载方式：
- *   pi -e D:/StopTheWorld/nano-sandbox/pi-extension.ts
+ * 内置斜杠命令：
+ * - /sandbox              查看隔离状态、配额、网络与配置文件摘要
+ * - /sandbox-off / -on    一键临时暂停 / 恢复沙箱（方便临时允许宿主机操作如 git push）
+ * - /sandbox-git          一键切换 .git 只读保护（🔒 ↔ 🔓）
+ * - /sandbox-ro           一键切换工作区只读模式
+ * - /sandbox-net          查看或动态切换网络白名单（off / allow / preset dev|github|python|npm / clear）
+ * - /sandbox-overlay      一键开关 OverlayFS 透明描图纸模式
+ * - /sandbox-diff         查看透明纸未落盘改动
+ * - /sandbox-rollback     一键撕掉透明纸还原工作区
+ * - /sandbox-commit       确认后将透明纸改动落盘回原项目
+ * - /sandbox-init-config  一键在 ~/.pi/agent/nano-sandbox.json 生成配置模板
  */
 
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import type {
   BashOperations,
@@ -25,8 +35,18 @@ import {
   createEditToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  getAgentDir,
 } from '@earendil-works/pi-coding-agent'
+import {
+  getDefaultGlobalConfigPath,
+  loadSandboxConfig,
+  NETWORK_HOST_PRESETS,
+  writeStarterConfig,
+} from './config.ts'
+import type { LoadedConfigResult } from './config.ts'
 import type { OverlayDiff } from './overlay.ts'
+import type { NetworkPolicy } from './policy.ts'
+import type { GatewayRoute, NetworkProxyConfig } from './proxy.ts'
 import type { SandboxOptions } from './sandbox.ts'
 import { createSandboxClient } from './wsl-client.ts'
 import type { SandboxClient, SandboxInfo } from './wsl-client.ts'
@@ -53,7 +73,6 @@ function escapeSingleQuotes(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
-/** 计算 cwd 相对于工作区根目录的 POSIX 子路径（若不在工作区内则返回 null） */
 function getRelativeSubdir(workspaceHostPath: string, targetCwd: string): string | null {
   const rel = path.relative(workspaceHostPath, targetCwd)
   if (!rel) return ''
@@ -61,12 +80,23 @@ function getRelativeSubdir(workspaceHostPath: string, targetCwd: string): string
   return rel.split(path.sep).join('/')
 }
 
-/** 生成 Pi 底部状态栏的护甲摘要文本 */
+function formatNetworkTag(net: unknown): string {
+  if (net === false || net === undefined) return 'offline'
+  if (net === true) return 'net:open'
+  const cfg = net as NetworkProxyConfig
+  const hosts = cfg.allowedHosts?.length ?? 0
+  const gws = cfg.gateways ? Object.keys(cfg.gateways).length : 0
+  const parts: string[] = []
+  if (hosts > 0) parts.push(`${hosts}h`)
+  if (gws > 0) parts.push(`${gws}gw`)
+  return parts.length > 0 ? `proxy(${parts.join('+')})` : 'offline'
+}
+
 function formatStatusLabel(info: SandboxInfo): string {
   const via = info.transport === 'wsl' ? 'wsl→' : ''
   const mode = info.policy.readOnly ? 'RO' : info.policy.overlay ? 'CoW' : 'RW'
-  const net = info.policy.network === false ? 'offline' : 'net'
-  const gitLock = info.policy.protectGit ? ' .git🔒' : ''
+  const net = formatNetworkTag(info.policy.network)
+  const gitLock = info.policy.protectGit ? ' .git🔒' : ' .git🔓'
   return `🛡 nano-sandbox [${via}${info.backend} | ${info.quotaBackend} | ${mode} | ${net}${gitLock}]`
 }
 
@@ -88,14 +118,11 @@ function createSandboxBashOps(client: SandboxClient, localCwd: string): BashOper
     exec: async (command, cwd, { onData, signal, timeout }) => {
       if (signal?.aborted) throw new Error('aborted')
 
-      // 若 Pi 传入工作区子目录，在沙箱内先安全 cd 进去
       const relSubdir = getRelativeSubdir(localCwd, cwd)
       if (relSubdir === null) {
         throw new Error(`安全拦截 [bash]：工作目录越出沙箱工作区 (${cwd})`)
       }
       const wrappedCmd = relSubdir ? `cd ${escapeSingleQuotes(relSubdir)} && ${command}` : command
-
-      // Pi 的 timeout 单位是秒，nano-sandbox 的 timeoutMs 单位是毫秒
       const timeoutMs = timeout && timeout > 0 ? timeout * 1000 : undefined
 
       const res = await client.exec('sh', ['-c', wrappedCmd], {
@@ -151,7 +178,16 @@ function createSandboxEditOps(client: SandboxClient): EditOperations {
 }
 
 export default function (pi: ExtensionAPI) {
+  const agentDir = getAgentDir()
   let localCwd = process.cwd()
+  let paused = false
+  let loadedConfig: LoadedConfigResult = {
+    options: {},
+    loadedFiles: [],
+    activeGateways: [],
+    skippedGateways: [],
+  }
+
   let currentOptions: SandboxOptions = {
     workspaceDir: localCwd,
     readOnly: false,
@@ -159,14 +195,46 @@ export default function (pi: ExtensionAPI) {
     overlay: false,
     network: false,
     seccomp: true,
-    timeoutMs: 30_000, // 交互开发场景给足默认 30 秒单命令超时
+    timeoutMs: 30_000,
   }
+
+  // 保存配置文件加载出的 gateways，便于 /sandbox-net 动态增减 allowedHosts 时不丢失网关
+  let configuredGateways: Readonly<Record<string, GatewayRoute>> | undefined
 
   let client: SandboxClient | undefined
   let starting: Promise<SandboxClient> | undefined
 
+  function applyConfigFiles(cwd: string): void {
+    localCwd = cwd
+    try {
+      loadedConfig = loadSandboxConfig(cwd, agentDir)
+    } catch (err) {
+      loadedConfig = { options: {}, loadedFiles: [], activeGateways: [], skippedGateways: [] }
+      console.error(`[nano-sandbox] 配置文件解析失败，回退默认安全策略: ${(err as Error).message}`)
+    }
+
+    const netOpt = loadedConfig.options.network
+    configuredGateways =
+      typeof netOpt === 'object' && netOpt !== null ? netOpt.gateways : undefined
+
+    currentOptions = {
+      workspaceDir: localCwd,
+      readOnly: false,
+      protectGit: true,
+      overlay: false,
+      network: false,
+      seccomp: true,
+      timeoutMs: 30_000,
+      ...loadedConfig.options,
+    }
+  }
+
   function refreshStatus(ctx?: ExtensionContext): void {
     if (!ctx) return
+    if (paused) {
+      ctx.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('warning', '⚠ nano-sandbox [PAUSED - direct host]'))
+      return
+    }
     if (!client) {
       ctx.ui.setStatus('nano-sandbox', undefined)
       return
@@ -176,8 +244,7 @@ export default function (pi: ExtensionAPI) {
 
   async function ensureClient(ctx?: ExtensionContext): Promise<SandboxClient> {
     if (ctx?.cwd && ctx.cwd !== localCwd && !client) {
-      localCwd = ctx.cwd
-      currentOptions = { ...currentOptions, workspaceDir: localCwd }
+      applyConfigFiles(ctx.cwd)
     }
     if (client) return client
     if (!starting) {
@@ -199,14 +266,54 @@ export default function (pi: ExtensionAPI) {
     return starting
   }
 
-  // 会话启动时预热 WSL 2 / 本地沙箱守护进程并点亮状态栏
+  async function confirmSwitchIfDirtyOverlay(
+    active: SandboxClient,
+    ctx: ExtensionContext,
+    actionLabel: string,
+  ): Promise<boolean> {
+    if (!active.info.policy.overlay) return true
+    const pending = await active.diff()
+    const total = countDiffChanges(pending)
+    if (total === 0) return true
+
+    return ctx.ui.confirm(
+      `发现 ${total} 处未提交的 Overlay 改动`,
+      `${formatDiffSummary(pending)}\n\n${actionLabel}会重建或暂停沙箱并丢弃这些未提交改动（建议先执行 /sandbox-commit）。确认丢弃并继续吗？`,
+    )
+  }
+
+  function getCurrentAllowedHosts(): string[] {
+    if (typeof currentOptions.network === 'object' && currentOptions.network !== null) {
+      return [...(currentOptions.network.allowedHosts ?? [])]
+    }
+    return []
+  }
+
+  function buildNetworkPolicyFromHosts(hosts: string[], includeConfiguredGateways: boolean): NetworkPolicy {
+    const uniqueHosts = [...new Set(hosts.map((h) => h.trim()).filter(Boolean))]
+    const gateways = includeConfiguredGateways ? configuredGateways : undefined
+    const hasGateways = Boolean(gateways && Object.keys(gateways).length > 0)
+    if (uniqueHosts.length === 0 && !hasGateways) {
+      return false
+    }
+    return {
+      allowedHosts: uniqueHosts,
+      gateways,
+    }
+  }
+
+  // 会话启动时加载配置文件并预热沙箱守护进程
   pi.on('session_start', async (_event, ctx) => {
-    localCwd = ctx.cwd
-    currentOptions = { ...currentOptions, workspaceDir: localCwd }
+    applyConfigFiles(ctx.cwd)
+    if (paused) {
+      refreshStatus(ctx)
+      return
+    }
     try {
       const active = await ensureClient(ctx)
+      const cfgHint = loadedConfig.loadedFiles.length > 0 ? `，已加载 ${loadedConfig.loadedFiles.length} 份配置` : ''
       ctx.ui.notify(
-        `nano-sandbox 已启用 (${active.info.transport}→${active.info.backend}, ${active.info.quotaBackend}, offline, .git🔒)`,
+        `nano-sandbox 已启用 (${active.info.transport}→${active.info.backend}, ${active.info.quotaBackend}, ${formatNetworkTag(active.info.policy.network)}${cfgHint})`,
         'info',
       )
     } catch (err) {
@@ -214,7 +321,6 @@ export default function (pi: ExtensionAPI) {
     }
   })
 
-  // 会话退出时自动关闭长驻守护进程并清理 OverlayFS 临时层
   pi.on('session_shutdown', async (_event, ctx) => {
     const active = client
     client = undefined
@@ -225,7 +331,9 @@ export default function (pi: ExtensionAPI) {
     }
   })
 
-  // 接管 4 大内置工具（保留 Pi 原生 schema、Prompt 指南与 TUI 彩色高亮/Diff 渲染）
+  // ==========================================
+  // 接管 4 大内置工具（paused=true 时无缝回退 Pi 原生本地工具）
+  // ==========================================
   const baseRead = createReadToolDefinition(localCwd)
   const baseWrite = createWriteToolDefinition(localCwd)
   const baseEdit = createEditToolDefinition(localCwd)
@@ -239,11 +347,13 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseRead.promptGuidelines,
     parameters: baseRead.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
+      if (paused) {
+        return createReadToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
+      }
       const active = await ensureClient(ctx)
-      const tool = createReadToolDefinition(ctx.cwd, {
+      return createReadToolDefinition(ctx.cwd, {
         operations: createSandboxReadOps(active),
-      })
-      return tool.execute(id, params, signal, onUpdate, ctx)
+      }).execute(id, params, signal, onUpdate, ctx)
     },
   })
 
@@ -255,11 +365,13 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseWrite.promptGuidelines,
     parameters: baseWrite.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
+      if (paused) {
+        return createWriteToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
+      }
       const active = await ensureClient(ctx)
-      const tool = createWriteToolDefinition(ctx.cwd, {
+      return createWriteToolDefinition(ctx.cwd, {
         operations: createSandboxWriteOps(active),
-      })
-      return tool.execute(id, params, signal, onUpdate, ctx)
+      }).execute(id, params, signal, onUpdate, ctx)
     },
   })
 
@@ -271,11 +383,13 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseEdit.promptGuidelines,
     parameters: baseEdit.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
+      if (paused) {
+        return createEditToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
+      }
       const active = await ensureClient(ctx)
-      const tool = createEditToolDefinition(ctx.cwd, {
+      return createEditToolDefinition(ctx.cwd, {
         operations: createSandboxEditOps(active),
-      })
-      return tool.execute(id, params, signal, onUpdate, ctx)
+      }).execute(id, params, signal, onUpdate, ctx)
     },
   })
 
@@ -287,63 +401,73 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseBash.promptGuidelines,
     parameters: baseBash.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
+      if (paused) {
+        return createBashToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
+      }
       const active = await ensureClient(ctx)
-      const tool = createBashToolDefinition(ctx.cwd, {
+      return createBashToolDefinition(ctx.cwd, {
         operations: createSandboxBashOps(active, ctx.cwd),
         exposeSessionEnvironment: false,
-      })
-      return tool.execute(id, params, signal, onUpdate, ctx)
+      }).execute(id, params, signal, onUpdate, ctx)
     },
   })
 
-  // 接管用户手动敲的 !命令，同样受沙箱保护
+  // 接管用户手动敲的 !命令（暂停时放回 Pi 原生处理）
   pi.on('user_bash', async (_event, ctx) => {
+    if (paused) return undefined
     const active = await ensureClient(ctx)
     return { operations: createSandboxBashOps(active, ctx.cwd) }
   })
 
-  // 在每次对话前向系统提示词注入当前沙箱环境信息，防止模型误用 Windows 盘符或撞墙
+  // 动态向模型注入当前沙箱环境信息
   pi.on('before_agent_start', async (event, ctx) => {
+    if (paused) {
+      return undefined
+    }
     const active = await ensureClient(ctx)
     const p = active.info.policy
+    const netSummary =
+      p.network === false
+        ? 'DISABLED (offline)'
+        : p.network === true
+          ? 'ENABLED (unrestricted)'
+          : (() => {
+              const cfg = p.network as NetworkProxyConfig
+              const parts: string[] = []
+              if (cfg.allowedHosts && cfg.allowedHosts.length > 0) {
+                parts.push(`allowedHosts=[${cfg.allowedHosts.join(', ')}]`)
+              }
+              if (cfg.gateways && Object.keys(cfg.gateways).length > 0) {
+                parts.push(`gateways=[${Object.keys(cfg.gateways).map((h) => `http://${h}`).join(', ')}]`)
+              }
+              return `CONTROLLED PROXY (${parts.join('; ')})`
+            })()
+
     const lines = [
       '',
       '## nano-sandbox Runtime Environment',
       `- The \`bash\` tool executes inside an isolated Linux sandbox (${active.info.backend} + ${active.info.quotaBackend}${p.seccomp ? ' + seccomp' : ''}).`,
       `- Inside \`bash\`, the workspace is mounted at \`/workspace\` (POSIX/Linux shell). Always use POSIX commands and relative paths rather than Windows drive paths.`,
       `- File tools (\`read\`, \`write\`, \`edit\`) share the same sandbox policy: access is strictly confined to the workspace directory.`,
-      `- Mode: ${p.readOnly ? 'READ-ONLY (writes blocked)' : p.overlay ? 'OVERLAY Copy-on-Write (changes staged in isolated upper layer)' : 'READ-WRITE workspace'}${p.protectGit ? '; `.git` is read-only protected' : ''}.`,
-      `- Network: ${p.network === false ? 'DISABLED (offline)' : p.network === true ? 'ENABLED' : 'CONTROLLED PROXY'}.`,
+      `- Mode: ${p.readOnly ? 'READ-ONLY (writes blocked)' : p.overlay ? 'OVERLAY Copy-on-Write (changes staged in isolated upper layer)' : 'READ-WRITE workspace'}${p.protectGit ? '; `.git` is read-only protected' : '; `.git` is writable'}.`,
+      `- Network: ${netSummary}.`,
     ]
     return { systemPrompt: `${event.systemPrompt}\n${lines.join('\n')}` }
   })
 
   // ==========================================
-  // 辅助函数：模式热切换前检查 Overlay 未提交改动（防呆保护）
-  // ==========================================
-  async function confirmSwitchIfDirtyOverlay(
-    active: SandboxClient,
-    ctx: ExtensionContext,
-    actionLabel: string,
-  ): Promise<boolean> {
-    if (!active.info.policy.overlay) return true
-    const pending = await active.diff()
-    const total = countDiffChanges(pending)
-    if (total === 0) return true
-
-    const ok = await ctx.ui.confirm(
-      `发现 ${total} 处未提交的 Overlay 改动`,
-      `${formatDiffSummary(pending)}\n\n${actionLabel}会重建沙箱并丢弃这些未提交改动（建议先执行 /sandbox-commit）。确认丢弃并继续吗？`,
-    )
-    return ok
-  }
-
-  // ==========================================
-  // 第 4 关：6 个 Pi 斜杠命令控制面板
+  // 斜杠命令控制面板
   // ==========================================
   pi.registerCommand('sandbox', {
-    description: '查看 nano-sandbox 当前隔离状态与硬件配额',
+    description: '查看 nano-sandbox 当前隔离状态、网络策略与配置文件信息',
     handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify(
+          'nano-sandbox 当前处于【已暂停 (PAUSED)】状态，所有工具正在宿主机直接运行。\n输入 /sandbox-on 可立即重新启用沙箱隔离。',
+          'warning',
+        )
+        return
+      }
       const active = await ensureClient(ctx)
       const { info } = active
       const p = info.policy
@@ -353,8 +477,9 @@ export default function (pi: ExtensionAPI) {
         `硬件配额 : ${info.quotaBackend} (${p.maxCpuCores} 核 / ${Math.round(p.memoryLimitBytes / 1024 / 1024)}MB / ${p.maxProcesses} 进程)`,
         `工作目录 : ${p.workspaceDir}`,
         `写入模式 : ${p.readOnly ? '只读 (readOnly)' : p.overlay ? 'OverlayFS 透明纸 (CoW)' : '直写工作区 (RW)'}`,
-        `.git 保护: ${p.protectGit ? '已锁只读 🔒' : '未开启'}`,
-        `网络策略 : ${p.network === false ? '彻底断网 (offline)' : p.network === true ? '直连放开' : '受控代理'}`,
+        `.git 保护: ${p.protectGit ? '已锁只读 🔒 (/sandbox-git 可切换)' : '已解锁可写 🔓 (/sandbox-git 可重锁)'}`,
+        `网络策略 : ${formatNetworkTag(p.network)} (/sandbox-net 查看或开关)`,
+        `配置文件 : ${loadedConfig.loadedFiles.length > 0 ? loadedConfig.loadedFiles.join(', ') : '未配置 (/sandbox-init-config 可一键生成)'}`,
       ]
       if (p.overlay) {
         lines.push('', formatDiffSummary(await active.diff()))
@@ -363,9 +488,198 @@ export default function (pi: ExtensionAPI) {
     },
   })
 
+  pi.registerCommand('sandbox-off', {
+    description: '临时暂停沙箱（恢复宿主机直跑，便于执行 git push 等宿主机操作）',
+    handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('nano-sandbox 已经处于暂停状态。', 'info')
+        return
+      }
+      if (client && !(await confirmSwitchIfDirtyOverlay(client, ctx, '暂停沙箱'))) {
+        ctx.ui.notify('已取消暂停，Overlay 改动已保留。', 'info')
+        return
+      }
+      const ok = await ctx.ui.confirm(
+        '确认临时暂停 nano-sandbox？',
+        '暂停后，bash / read / write / edit 将直接在宿主机以你的账号权限运行（无隔离）。\n完成后可随时输入 /sandbox-on 一键重新开启隔离。',
+      )
+      if (!ok) {
+        ctx.ui.notify('已取消，沙箱继续保护中。', 'info')
+        return
+      }
+      paused = true
+      const active = client
+      client = undefined
+      if (active) await active.close()
+      refreshStatus(ctx)
+      ctx.ui.notify('nano-sandbox 已暂停（宿主机直跑模式）。需要恢复时请输入 /sandbox-on。', 'warning')
+    },
+  })
+
+  pi.registerCommand('sandbox-on', {
+    description: '重新启用已暂停的 nano-sandbox 隔离',
+    handler: async (_args, ctx) => {
+      if (!paused && client) {
+        ctx.ui.notify('nano-sandbox 正在运行保护中。', 'info')
+        return
+      }
+      paused = false
+      applyConfigFiles(ctx.cwd)
+      try {
+        const active = await ensureClient(ctx)
+        refreshStatus(ctx)
+        ctx.ui.notify(
+          `nano-sandbox 已重新开启保护！(${active.info.transport}→${active.info.backend}, ${formatNetworkTag(active.info.policy.network)})`,
+          'info',
+        )
+      } catch (err) {
+        paused = true
+        refreshStatus(ctx)
+        ctx.ui.notify(`重新开启失败 (Fail-Closed): ${(err as Error).message}`, 'error')
+      }
+    },
+  })
+
+  pi.registerCommand('sandbox-git', {
+    description: '一键切换 .git 目录只读保护（锁死防误删 ↔ 解锁允许 git commit）',
+    handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
+      const active = await ensureClient(ctx)
+      const nextProtectGit = !active.info.policy.protectGit
+      if (!(await confirmSwitchIfDirtyOverlay(active, ctx, '切换 .git 保护'))) {
+        ctx.ui.notify('已取消切换，Overlay 改动已保留。', 'info')
+        return
+      }
+      currentOptions = { ...currentOptions, protectGit: nextProtectGit }
+      await active.reconfigure(currentOptions)
+      refreshStatus(ctx)
+      ctx.ui.notify(
+        nextProtectGit
+          ? '.git 目录已重新锁死为只读 🔒（防误删与篡改历史）。'
+          : '.git 目录已临时解锁 🔓（现在可在沙箱内执行 git commit；用完建议再敲 /sandbox-git 锁上）。',
+        nextProtectGit ? 'info' : 'warning',
+      )
+    },
+  })
+
+  pi.registerCommand('sandbox-net', {
+    description: '管理沙箱网络白名单与网关：/sandbox-net [off | preset dev|github|python|npm | allow <host...> | clear]',
+    handler: async (args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
+      const active = await ensureClient(ctx)
+      const tokens = args.trim().split(/\s+/).filter(Boolean)
+
+      // 无参数：展示当前网络策略与实用示例
+      if (tokens.length === 0) {
+        const net = active.info.policy.network
+        const lines: string[] = [`当前网络状态: ${formatNetworkTag(net)}`]
+        if (typeof net === 'object' && net !== null) {
+          const cfg = net as NetworkProxyConfig
+          lines.push(`放行域名白名单: ${(cfg.allowedHosts ?? []).length > 0 ? (cfg.allowedHosts ?? []).join(', ') : '(无)'}`)
+          const gwNames = cfg.gateways ? Object.keys(cfg.gateways) : []
+          lines.push(`激活协议网关  : ${gwNames.length > 0 ? gwNames.map((g) => `http://${g}`).join(', ') : '(无)'}`)
+        }
+        if (loadedConfig.skippedGateways.length > 0) {
+          lines.push(
+            `未激活网关(缺环境变量): ${loadedConfig.skippedGateways.map((s) => `${s.host} (需 ${s.missingEnv})`).join(', ')}`,
+          )
+        }
+        lines.push(
+          '',
+          '常用指令：',
+          '  /sandbox-net preset dev     → 一键放行 GitHub + PyPI + npm',
+          '  /sandbox-net preset github  → 一键放行 GitHub 相关域名',
+          '  /sandbox-net allow a.com    → 追加单个或多个白名单域名',
+          '  /sandbox-net off            → 立即彻底断网',
+        )
+        ctx.ui.notify(lines.join('\n'), 'info')
+        return
+      }
+
+      const sub = tokens[0].toLowerCase()
+      let nextNetwork: NetworkPolicy
+
+      if (sub === 'off' || sub === 'clear') {
+        nextNetwork = false
+      } else if (sub === 'preset') {
+        const presetName = (tokens[1] ?? '').toLowerCase()
+        const presetHosts = NETWORK_HOST_PRESETS[presetName]
+        if (!presetHosts) {
+          ctx.ui.notify(
+            `未知网络预设 "${presetName}"。可用预设：${Object.keys(NETWORK_HOST_PRESETS).join(', ')}`,
+            'warning',
+          )
+          return
+        }
+        nextNetwork = buildNetworkPolicyFromHosts([...getCurrentAllowedHosts(), ...presetHosts], true)
+      } else if (sub === 'allow') {
+        const newHosts = tokens.slice(1)
+        if (newHosts.length === 0) {
+          ctx.ui.notify('请提供至少一个域名，例如：/sandbox-net allow github.com pypi.org', 'warning')
+          return
+        }
+        nextNetwork = buildNetworkPolicyFromHosts([...getCurrentAllowedHosts(), ...newHosts], true)
+      } else {
+        ctx.ui.notify(
+          `未知子命令 "${sub}"。用法：/sandbox-net [off | clear | preset dev|github|python|npm | allow <host...>]`,
+          'warning',
+        )
+        return
+      }
+
+      if (!(await confirmSwitchIfDirtyOverlay(active, ctx, '切换网络策略'))) {
+        ctx.ui.notify('已取消切换，Overlay 改动已保留。', 'info')
+        return
+      }
+
+      currentOptions = { ...currentOptions, network: nextNetwork }
+      await active.reconfigure(currentOptions)
+      refreshStatus(ctx)
+
+      if (nextNetwork === false) {
+        ctx.ui.notify('沙箱网络已彻底关闭 (offline)。', 'info')
+      } else {
+        const cfg = nextNetwork as NetworkProxyConfig
+        ctx.ui.notify(
+          `已更新沙箱审查代理白名单 (${(cfg.allowedHosts ?? []).length} 个域名)：\n${(cfg.allowedHosts ?? []).join(', ')}`,
+          'info',
+        )
+      }
+    },
+  })
+
+  pi.registerCommand('sandbox-init-config', {
+    description: '在 ~/.pi/agent/nano-sandbox.json 一键生成配置模板（白名单与 HTTPS 网关示例）',
+    handler: async (_args, ctx) => {
+      const targetPath = getDefaultGlobalConfigPath(agentDir)
+      if (existsSync(targetPath)) {
+        ctx.ui.notify(`配置文件已存在：${targetPath}\n直接编辑该文件后敲 /reload 即可生效。`, 'info')
+        return
+      }
+      writeStarterConfig(targetPath)
+      ctx.ui.notify(
+        [
+          `已生成起步配置模板：${targetPath}`,
+          '你可以在里面修改 networkPresets（如改为 ["github"] 或 ["dev"]），或在宿主机设置 GITHUB_TOKEN / DEEPSEEK_API_KEY 环境变量以激活零凭据 HTTPS 网关，改完敲 /reload 即生效！',
+        ].join('\n'),
+        'info',
+      )
+    },
+  })
+
   pi.registerCommand('sandbox-ro', {
     description: '一键切换工作区只读模式 (readOnly)',
     handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
       const active = await ensureClient(ctx)
       const nextReadOnly = !active.info.policy.readOnly
       if (!(await confirmSwitchIfDirtyOverlay(active, ctx, '切换只读模式'))) {
@@ -375,7 +689,6 @@ export default function (pi: ExtensionAPI) {
       currentOptions = {
         ...currentOptions,
         readOnly: nextReadOnly,
-        // 只读模式下自动关闭 overlay
         overlay: nextReadOnly ? false : currentOptions.overlay,
       }
       await active.reconfigure(currentOptions)
@@ -390,6 +703,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-overlay', {
     description: '一键开关 OverlayFS 透明描图纸模式 (支持 diff / rollback / commit)',
     handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
       const active = await ensureClient(ctx)
       const nextOverlay = !active.info.policy.overlay
       if (!nextOverlay && !(await confirmSwitchIfDirtyOverlay(active, ctx, '关闭 OverlayFS 模式'))) {
@@ -399,7 +716,6 @@ export default function (pi: ExtensionAPI) {
       currentOptions = {
         ...currentOptions,
         overlay: nextOverlay,
-        // 开启 overlay 时自动退出只读模式
         readOnly: nextOverlay ? false : currentOptions.readOnly,
       }
       await active.reconfigure(currentOptions)
@@ -416,6 +732,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-diff', {
     description: '查看 OverlayFS 透明纸上尚未落盘的所有改动',
     handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
       const active = await ensureClient(ctx)
       if (!active.info.policy.overlay) {
         ctx.ui.notify('当前未开启 OverlayFS 模式，请先执行 /sandbox-overlay 开启。', 'warning')
@@ -428,6 +748,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-rollback', {
     description: '一键撕掉 OverlayFS 透明纸，瞬间还原工作区',
     handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
       const active = await ensureClient(ctx)
       if (!active.info.policy.overlay) {
         ctx.ui.notify('当前未开启 OverlayFS 模式，无法回滚。', 'warning')
@@ -455,6 +779,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-commit', {
     description: '确认将 OverlayFS 透明纸上的改动同步落盘回原项目',
     handler: async (_args, ctx) => {
+      if (paused) {
+        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
+        return
+      }
       const active = await ensureClient(ctx)
       if (!active.info.policy.overlay) {
         ctx.ui.notify('当前未开启 OverlayFS 模式，当前改动已直接写入工作区。', 'warning')

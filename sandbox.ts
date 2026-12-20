@@ -93,6 +93,7 @@ interface Invocation {
   argv: string[]
   tmpDir: string
   cwd?: string
+  extraPathDir?: string
   hostEnv?: Record<string, string>
   /** 若存在，作为第 4 个 stdio (fd 3) 透传给 bwrap --seccomp 3 */
   seccompFd?: number
@@ -115,6 +116,22 @@ const LANDLOCK_HELPER = resolve(CURRENT_DIR, 'landlock-exec.py')
 const PROXY_BRIDGE = resolve(CURRENT_DIR, 'proxy-bridge.py')
 const SANDBOX_PROXY_SOCK = '/run/nano-proxy/proxy.sock'
 const SANDBOX_PROXY_BRIDGE = '/run/nano-proxy/bridge.py'
+const SANDBOX_NODE_MOUNT = '/opt/node'
+
+/**
+ * 若当前 Node 运行时安装在 /usr 之外（如 ~/.local/node、~/.nvm、~/.fnm），
+ * 返回其安装根目录以便只读挂载进沙箱（绝不暴露整个 $HOME，同时让沙箱能跑 node/npm）。
+ */
+function detectExternalNodeRoot(): string | undefined {
+  const execBin = process.execPath
+  if (!execBin || execBin.startsWith('/usr/')) return undefined
+  const binDir = dirname(execBin)
+  const rootDir = dirname(binDir)
+  if (existsSync(resolve(binDir, 'node'))) {
+    return rootDir
+  }
+  return undefined
+}
 
 // ==========================================
 // 沙箱故障识别规则（区分“沙箱启动坏了” vs “业务脚本报错”）
@@ -154,9 +171,11 @@ export function matchRunnerFailure(
 function buildSafeEnv(
   tmpDir: string,
   extraEnv?: Readonly<Record<string, string>>,
+  extraPathDir?: string,
 ): Record<string, string> {
+  const basePath = '/usr/local/bin:/usr/bin:/bin'
   return {
-    PATH: '/usr/local/bin:/usr/bin:/bin',
+    PATH: extraPathDir ? `${extraPathDir}:${basePath}` : basePath,
     HOME: tmpDir,
     TMPDIR: tmpDir,
     LANG: 'C.UTF-8',
@@ -251,6 +270,14 @@ function buildBwrapInvocation(
     '--tmpfs', '/tmp',
   ]
 
+  // 若宿主机 Node 安装在 /usr 外（如 ~/.local/node），仅只读挂载该工具目录进 /opt/node
+  const externalNodeRoot = detectExternalNodeRoot()
+  let extraPathDir: string | undefined
+  if (externalNodeRoot) {
+    bwrapArgs.push('--ro-bind', externalNodeRoot, SANDBOX_NODE_MOUNT)
+    extraPathDir = `${SANDBOX_NODE_MOUNT}/bin`
+  }
+
   if (overlay && !policy.readOnly) {
     // OverlayFS 写时复制：原项目只读底层 + 透明差异层 upper，原项目纹丝不动！
     bwrapArgs.push(
@@ -323,7 +350,14 @@ function buildBwrapInvocation(
     bwrapArgs.push('--', command, ...args)
   }
 
-  return { bin: bwrapBin, argv: bwrapArgs, tmpDir: '/tmp', seccompFd, cleanup: cleanupSeccomp }
+  return {
+    bin: bwrapBin,
+    argv: bwrapArgs,
+    tmpDir: '/tmp',
+    extraPathDir,
+    seccompFd,
+    cleanup: cleanupSeccomp,
+  }
 }
 
 // ==========================================
@@ -365,6 +399,13 @@ function buildLandlockInvocation(
     '--rw', '/dev/null',
   ]
 
+  const externalNodeRoot = detectExternalNodeRoot()
+  let extraPathDir: string | undefined
+  if (externalNodeRoot) {
+    llArgs.push('--ro', externalNodeRoot)
+    extraPathDir = `${externalNodeRoot}/bin`
+  }
+
   // Landlock 降级模式叠加 Seccomp-BPF：
   // 1) 封禁 ptrace/bpf/io_uring/mount/unshare 等 24 个高危系统调用
   // 2) 当 network === false 时，按参数拦截 socket(AF_INET/AF_INET6)，补齐无 Network Namespace 的断网短板！
@@ -394,6 +435,7 @@ function buildLandlockInvocation(
     bin: 'python3',
     argv: llArgs,
     tmpDir: scratchDir,
+    extraPathDir,
     cleanup: () => {
       cleanupSeccomp()
       rmSync(scratchDir, { recursive: true, force: true })
@@ -509,7 +551,7 @@ function runStartupProbe(
 
   try {
     const res = spawnSync(inv.bin, inv.argv, {
-      env: { ...buildSafeEnv(inv.tmpDir, policy.extraEnv), ...inv.hostEnv },
+      env: { ...buildSafeEnv(inv.tmpDir, policy.extraEnv, inv.extraPathDir), ...inv.hostEnv },
       stdio: inv.seccompFd !== undefined ? ['ignore', 'pipe', 'pipe', inv.seccompFd] : ['ignore', 'pipe', 'pipe'],
       encoding: 'utf-8',
       timeout: 2000,
@@ -698,7 +740,10 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       let settled = false
 
       const child = spawn(invocation.bin, invocation.argv, {
-        env: { ...buildSafeEnv(invocation.tmpDir, policy.extraEnv), ...invocation.hostEnv },
+        env: {
+          ...buildSafeEnv(invocation.tmpDir, policy.extraEnv, invocation.extraPathDir),
+          ...invocation.hostEnv,
+        },
         cwd: invocation.cwd,
         stdio:
           invocation.seccompFd !== undefined
