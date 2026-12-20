@@ -2,6 +2,11 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.3.1] - 2026-04-20
+
+### Changed
+- 将查看沙箱状态的斜杠命令由 `/sandbox` 重命名为更具体的 `/sandbox-status`，与其他 `/sandbox-*` 命令保持一致。
+
 ## [1.3.0] - 2026-04-20
 
 ### Added

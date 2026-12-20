@@ -8,7 +8,7 @@
  *   Linux / WSL 上零延迟本地直连运行。
  *
  * 内置斜杠命令：
- * - /sandbox              查看隔离状态、配额、网络与配置文件摘要
+ * - /sandbox-status       查看隔离状态、配额、网络与配置文件摘要
  * - /sandbox-off / -on    一键临时暂停 / 恢复沙箱（方便临时允许宿主机操作如 git push）
  * - /sandbox-git          一键切换 .git 只读保护（🔒 ↔ 🔓）
  * - /sandbox-ro           一键切换工作区只读模式
@@ -458,7 +458,7 @@ export default function (pi: ExtensionAPI) {
   // ==========================================
   // 斜杠命令控制面板
   // ==========================================
-  pi.registerCommand('sandbox', {
+  pi.registerCommand('sandbox-status', {
     description: '查看 nano-sandbox 当前隔离状态、网络策略与配置文件信息',
     handler: async (_args, ctx) => {
       if (paused) {

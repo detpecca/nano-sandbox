@@ -148,7 +148,7 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 pi install git:github.com/detpecca/nano-sandbox
 
 # 锁定稳定版本安装
-pi install git:github.com/detpecca/nano-sandbox@v1.3.0
+pi install git:github.com/detpecca/nano-sandbox@v1.3.1
 
 # 或者仅临时试用一次（不写入配置）
 pi -e git:github.com/detpecca/nano-sandbox
@@ -161,7 +161,7 @@ pi -e D:/StopTheWorld/nano-sandbox/pi-extension.ts
 *(WSL 默认发行版为 `Ubuntu`，可通过环境变量 `NANO_SANDBOX_WSL_DISTRO` 指定；已安装的包可通过 `pi list` / `pi update --extensions` / `pi remove` 统一管理。)*
 
 加载后默认启用：**直接写工作区 + `.git` 只读锁死 + 彻底断网 + Cgroups v2 配额 + Seccomp-BPF**，并在 Pi 内提供完整的斜杠控制面板：
-- `/sandbox`：查看当前隔离后端、硬件配额、网络白名单与配置文件状态
+- `/sandbox-status`：查看当前隔离后端、硬件配额、网络白名单与配置文件状态
 - `/sandbox-off` / `/sandbox-on`：一键临时暂停 / 重新开启沙箱（暂停前弹窗确认防呆，方便临时执行 `git push` 等宿主机操作）
 - `/sandbox-net [subcommand]`：实时管理沙箱审查代理网络
   - `/sandbox-net preset dev`：一键放行常用开发网站（GitHub + PyPI + npm）
@@ -249,7 +249,8 @@ try {
 
 ## 演进记录
 
-- **v1.3**（当前）：新增 `/sandbox-off` & `/sandbox-on` 一键暂停/恢复、`/sandbox-net` 动态白名单与 `dev`/`github`/`python`/`npm` 预设、`/sandbox-git` 保护开关、配置文件系统（`config.ts` + `/sandbox-init-config` + `${env:VAR}` 零明文凭据引用）以及外部 Node 运行时自动只读挂载（`/opt/node`）。
+- **v1.3.1**（当前）：将查看沙箱状态的斜杠命令从 `/sandbox` 重命名为更直观的 `/sandbox-status`。
+- **v1.3**：新增 `/sandbox-off` & `/sandbox-on` 一键暂停/恢复、`/sandbox-net` 动态白名单与 `dev`/`github`/`python`/`npm` 预设、`/sandbox-git` 保护开关、配置文件系统（`config.ts` + `/sandbox-init-config` + `${env:VAR}` 零明文凭据引用）以及外部 Node 运行时自动只读挂载（`/opt/node`）。
 - **v1.2**：正式封装为 Pi Coding Agent 两栖扩展（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`），补齐流式 `onData`、`AbortSignal` 中断强杀与原始 `Buffer` 读写；Windows 宿主机 Pi 自动通过长驻 WSL 2 守护进程驱动 Linux 内核沙箱，接管 `bash`/`read`/`write`/`edit` 与 `!命令`，内置状态栏与斜杠命令控制面板。
 - **v1.1**：新增 HTTPS 协议升级网关（`network.gateways`，明文经本机 Unix Socket 进入宿主机，注入真 Token 并升级为标准 HTTPS TLS 发出，支持 `allowedMethods` 方法级审查与 `buildGatewayPreset()` 主流服务按需预设）。
 - **v1.0**：新增零依赖 Seccomp-BPF 高危系统调用黑名单编译器（`seccomp.ts`），同时覆盖 `bwrap --seccomp` 与 `Landlock` 后端，并在 Landlock + `network: false` 下通过参数级过滤拦截 `AF_INET`/`AF_INET6` 实现内核级断网，集齐 Linux 沙箱四大核心内核原语（Namespaces + Landlock + Cgroups v2 + Seccomp）。
