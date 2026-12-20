@@ -112,6 +112,8 @@ nano-sandbox/
 ├── rpc-server.ts      # 长驻 NDJSON over stdio 沙箱服务端（供 Windows 跨 WSL 2 调用）
 ├── wsl-client.ts      # 两栖统一客户端（Windows 自动桥接 WSL 2，Linux 本地直连）
 ├── pi-extension.ts    # Pi Coding Agent 扩展入口（接管 4 大工具 + !命令 + 斜杠控制面板）
+├── package.json       # Pi Package 清单（声明 pi.extensions，支持 pi install 一键安装）
+├── CHANGELOG.md       # Pi 扩展更新日志
 ├── demo.ts            # 全套越狱与安全一致性验证实验（11 大安全实验）
 ├── .gitignore
 └── README.md
@@ -138,11 +140,23 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 
 ### 作为 Pi Coding Agent 扩展使用（Windows 与 Linux 通吃！）
 
-无需离开 Windows，直接在任意项目目录启动 Pi 并加载 `pi-extension.ts`：
+**方式 1：一键从 GitHub 安装（推荐）**
+```bash
+# 永久安装（自动写入 ~/.pi/agent/settings.json）
+pi install git:github.com/detpecca/nano-sandbox
+
+# 锁定稳定版本安装
+pi install git:github.com/detpecca/nano-sandbox@v1.2.0
+
+# 或者仅临时试用一次（不写入配置）
+pi -e git:github.com/detpecca/nano-sandbox
+```
+
+**方式 2：本地源码直接加载**
 ```bash
 pi -e D:/StopTheWorld/nano-sandbox/pi-extension.ts
 ```
-*(若希望所有项目自动启用，可在 `~/.pi/agent/settings.json` 的 `"extensions"` 数组中添加该路径；WSL 默认发行版为 `Ubuntu`，可通过环境变量 `NANO_SANDBOX_WSL_DISTRO` 指定。)*
+*(WSL 默认发行版为 `Ubuntu`，可通过环境变量 `NANO_SANDBOX_WSL_DISTRO` 指定；已安装的包可通过 `pi list` / `pi update --extensions` / `pi remove` 统一管理。)*
 
 加载后默认启用：**直接写工作区 + `.git` 只读锁死 + 彻底断网 + Cgroups v2 配额 + Seccomp-BPF**，并在 Pi 内提供 6 个斜杠命令：
 - `/sandbox`：查看当前隔离后端、硬件配额与模式状态

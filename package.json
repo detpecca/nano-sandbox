@@ -1,0 +1,50 @@
+{
+  "name": "@detpecca/nano-sandbox",
+  "version": "1.2.0",
+  "description": "Minimal zero-dependency Linux/WSL2 sandbox for AI Agents and Pi Coding Agent (bwrap, Landlock, Cgroups v2, Seccomp-BPF, OverlayFS, UDS proxy)",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "sandbox",
+    "linux",
+    "wsl2",
+    "bubblewrap",
+    "landlock",
+    "seccomp",
+    "overlayfs",
+    "cgroups",
+    "ai-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/detpecca/nano-sandbox.git"
+  },
+  "homepage": "https://github.com/detpecca/nano-sandbox#readme",
+  "files": [
+    "policy.ts",
+    "sandbox.ts",
+    "seccomp.ts",
+    "overlay.ts",
+    "proxy.ts",
+    "proxy-bridge.py",
+    "landlock-exec.py",
+    "rpc-server.ts",
+    "wsl-client.ts",
+    "pi-extension.ts",
+    "demo.ts",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./pi-extension.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
