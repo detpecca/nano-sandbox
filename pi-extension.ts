@@ -177,10 +177,17 @@ function createSandboxEditOps(client: SandboxClient): EditOperations {
   }
 }
 
+type SandboxState = 'active' | 'paused' | 'failed'
+
 export default function (pi: ExtensionAPI) {
   const agentDir = getAgentDir()
   let localCwd = process.cwd()
-  let paused = false
+  // 严格 3 态安全状态机：
+  // - 'active' : 沙箱运行中，所有工具受隔离保护
+  // - 'paused' : 仅用户通过 /sandbox-off 明确弹窗确认后才进入，允许宿主机直跑
+  // - 'failed' : 启动/恢复探针失败，严格 Fail-Closed 阻断所有工具，绝不静默回退宿主机！
+  let state: SandboxState = 'active'
+  let lastFailureReason = ''
   let loadedConfig: LoadedConfigResult = {
     options: {},
     loadedFiles: [],
@@ -198,19 +205,20 @@ export default function (pi: ExtensionAPI) {
     timeoutMs: 30_000,
   }
 
-  // 保存配置文件加载出的 gateways，便于 /sandbox-net 动态增减 allowedHosts 时不丢失网关
+  // 保存全局配置加载出的 gateways，便于 /sandbox-net 动态增减 allowedHosts 时不丢失网关
   let configuredGateways: Readonly<Record<string, GatewayRoute>> | undefined
 
   let client: SandboxClient | undefined
   let starting: Promise<SandboxClient> | undefined
 
-  function applyConfigFiles(cwd: string): void {
+  function applyGlobalConfig(cwd: string): void {
     localCwd = cwd
     try {
-      loadedConfig = loadSandboxConfig(cwd, agentDir)
+      // 安全铁律：只加载用户全局 ~/.pi/agent/nano-sandbox.json，绝不读取项目仓库内配置
+      loadedConfig = loadSandboxConfig(agentDir)
     } catch (err) {
       loadedConfig = { options: {}, loadedFiles: [], activeGateways: [], skippedGateways: [] }
-      console.error(`[nano-sandbox] 配置文件解析失败，回退默认安全策略: ${(err as Error).message}`)
+      console.error(`[nano-sandbox] 全局配置文件解析失败，回退默认安全策略: ${(err as Error).message}`)
     }
 
     const netOpt = loadedConfig.options.network
@@ -229,10 +237,41 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  function buildFailClosedError(): Error {
+    return new Error(
+      `Fail-Closed 阻断：nano-sandbox 启动或恢复失败 (${lastFailureReason || 'unknown error'})，已阻止工具回退到宿主机运行。请排查后执行 /sandbox-on 重试，或明确确认风险后手动执行 /sandbox-off。`,
+    )
+  }
+
+  function assertNotFailed(): void {
+    if (state === 'failed') {
+      throw buildFailClosedError()
+    }
+  }
+
+  function requireActiveState(ctx: ExtensionContext): boolean {
+    if (state === 'paused') {
+      ctx.ui.notify('沙箱当前已暂停，请先执行 /sandbox-on。', 'warning')
+      return false
+    }
+    if (state === 'failed') {
+      ctx.ui.notify(
+        `沙箱当前处于 Fail-Closed 阻断状态 (${lastFailureReason})。请修复环境后执行 /sandbox-on 重试，或手动 /sandbox-off。`,
+        'error',
+      )
+      return false
+    }
+    return true
+  }
+
   function refreshStatus(ctx?: ExtensionContext): void {
     if (!ctx) return
-    if (paused) {
+    if (state === 'paused') {
       ctx.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('warning', '⚠ nano-sandbox [PAUSED - direct host]'))
+      return
+    }
+    if (state === 'failed') {
+      ctx.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('error', '🛑 nano-sandbox [FAILED - tools blocked]'))
       return
     }
     if (!client) {
@@ -243,8 +282,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function ensureClient(ctx?: ExtensionContext): Promise<SandboxClient> {
+    assertNotFailed()
     if (ctx?.cwd && ctx.cwd !== localCwd && !client) {
-      applyConfigFiles(ctx.cwd)
+      applyGlobalConfig(ctx.cwd)
     }
     if (client) return client
     if (!starting) {
@@ -252,11 +292,15 @@ export default function (pi: ExtensionAPI) {
       starting = createSandboxClient(currentOptions)
         .then((created) => {
           client = created
+          state = 'active'
+          lastFailureReason = ''
           refreshStatus(ctx)
           return created
         })
         .catch((err) => {
-          ctx?.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('error', '🛡 nano-sandbox: failed'))
+          state = 'failed'
+          lastFailureReason = (err as Error).message || String(err)
+          refreshStatus(ctx)
           throw err
         })
         .finally(() => {
@@ -302,22 +346,25 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  // 会话启动时加载配置文件并预热沙箱守护进程
+  // 会话启动时加载用户全局配置并预热沙箱守护进程
   pi.on('session_start', async (_event, ctx) => {
-    applyConfigFiles(ctx.cwd)
-    if (paused) {
+    applyGlobalConfig(ctx.cwd)
+    if (state === 'paused') {
       refreshStatus(ctx)
       return
     }
     try {
       const active = await ensureClient(ctx)
-      const cfgHint = loadedConfig.loadedFiles.length > 0 ? `，已加载 ${loadedConfig.loadedFiles.length} 份配置` : ''
+      const cfgHint = loadedConfig.loadedFiles.length > 0 ? '，已加载全局配置' : ''
       ctx.ui.notify(
         `nano-sandbox 已启用 (${active.info.transport}→${active.info.backend}, ${active.info.quotaBackend}, ${formatNetworkTag(active.info.policy.network)}${cfgHint})`,
         'info',
       )
     } catch (err) {
-      ctx.ui.notify(`nano-sandbox 启动失败 (Fail-Closed): ${(err as Error).message}`, 'error')
+      ctx.ui.notify(
+        `nano-sandbox 启动失败，已进入 Fail-Closed 阻断状态（所有工具已锁死，绝不回退宿主机）: ${(err as Error).message}`,
+        'error',
+      )
     }
   })
 
@@ -332,7 +379,7 @@ export default function (pi: ExtensionAPI) {
   })
 
   // ==========================================
-  // 接管 4 大内置工具（paused=true 时无缝回退 Pi 原生本地工具）
+  // 接管 4 大内置工具（仅 state==='paused' 回退原生；state==='failed' 严格 Fail-Closed 阻断！）
   // ==========================================
   const baseRead = createReadToolDefinition(localCwd)
   const baseWrite = createWriteToolDefinition(localCwd)
@@ -347,7 +394,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseRead.promptGuidelines,
     parameters: baseRead.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
-      if (paused) {
+      if (state === 'paused') {
         return createReadToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
       }
       const active = await ensureClient(ctx)
@@ -365,7 +412,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseWrite.promptGuidelines,
     parameters: baseWrite.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
-      if (paused) {
+      if (state === 'paused') {
         return createWriteToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
       }
       const active = await ensureClient(ctx)
@@ -383,7 +430,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseEdit.promptGuidelines,
     parameters: baseEdit.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
-      if (paused) {
+      if (state === 'paused') {
         return createEditToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
       }
       const active = await ensureClient(ctx)
@@ -401,7 +448,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: baseBash.promptGuidelines,
     parameters: baseBash.parameters,
     async execute(id, params, signal, onUpdate, ctx) {
-      if (paused) {
+      if (state === 'paused') {
         return createBashToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
       }
       const active = await ensureClient(ctx)
@@ -412,17 +459,31 @@ export default function (pi: ExtensionAPI) {
     },
   })
 
-  // 接管用户手动敲的 !命令（暂停时放回 Pi 原生处理）
+  // 接管用户手动敲的 !命令（paused 放回原生；failed 同样严格 Fail-Closed 阻断！）
   pi.on('user_bash', async (_event, ctx) => {
-    if (paused) return undefined
+    if (state === 'paused') return undefined
+    if (state === 'failed') {
+      return {
+        operations: {
+          exec: async () => {
+            throw buildFailClosedError()
+          },
+        },
+      }
+    }
     const active = await ensureClient(ctx)
     return { operations: createSandboxBashOps(active, ctx.cwd) }
   })
 
   // 动态向模型注入当前沙箱环境信息
   pi.on('before_agent_start', async (event, ctx) => {
-    if (paused) {
+    if (state === 'paused') {
       return undefined
+    }
+    if (state === 'failed') {
+      return {
+        systemPrompt: `${event.systemPrompt}\n\n## nano-sandbox Runtime Environment\n- FAIL-CLOSED: Sandbox initialization failed (${lastFailureReason}). All tools are blocked until the user fixes the environment and runs /sandbox-on (or explicitly runs /sandbox-off).`,
+      }
     }
     const active = await ensureClient(ctx)
     const p = active.info.policy
@@ -461,10 +522,17 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-status', {
     description: '查看 nano-sandbox 当前隔离状态、网络策略与配置文件信息',
     handler: async (_args, ctx) => {
-      if (paused) {
+      if (state === 'paused') {
         ctx.ui.notify(
           'nano-sandbox 当前处于【已暂停 (PAUSED)】状态，所有工具正在宿主机直接运行。\n输入 /sandbox-on 可立即重新启用沙箱隔离。',
           'warning',
+        )
+        return
+      }
+      if (state === 'failed') {
+        ctx.ui.notify(
+          `nano-sandbox 当前处于【Fail-Closed 阻断 (FAILED)】状态！\n失败原因 : ${lastFailureReason}\n所有工具已被锁死（绝不退回宿主机裸奔）。请排查环境后执行 /sandbox-on 重试，或确认风险后手动执行 /sandbox-off。`,
+          'error',
         )
         return
       }
@@ -479,7 +547,7 @@ export default function (pi: ExtensionAPI) {
         `写入模式 : ${p.readOnly ? '只读 (readOnly)' : p.overlay ? 'OverlayFS 透明纸 (CoW)' : '直写工作区 (RW)'}`,
         `.git 保护: ${p.protectGit ? '已锁只读 🔒 (/sandbox-git 可切换)' : '已解锁可写 🔓 (/sandbox-git 可重锁)'}`,
         `网络策略 : ${formatNetworkTag(p.network)} (/sandbox-net 查看或开关)`,
-        `配置文件 : ${loadedConfig.loadedFiles.length > 0 ? loadedConfig.loadedFiles.join(', ') : '未配置 (/sandbox-init-config 可一键生成)'}`,
+        `全局配置 : ${loadedConfig.loadedFiles.length > 0 ? loadedConfig.loadedFiles.join(', ') : '未配置 (/sandbox-init-config 可一键生成；出于安全严禁读取项目内配置)'}`,
       ]
       if (p.overlay) {
         lines.push('', formatDiffSummary(await active.diff()))
@@ -491,7 +559,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-off', {
     description: '临时暂停沙箱（恢复宿主机直跑，便于执行 git push 等宿主机操作）',
     handler: async (_args, ctx) => {
-      if (paused) {
+      if (state === 'paused') {
         ctx.ui.notify('nano-sandbox 已经处于暂停状态。', 'info')
         return
       }
@@ -504,10 +572,11 @@ export default function (pi: ExtensionAPI) {
         '暂停后，bash / read / write / edit 将直接在宿主机以你的账号权限运行（无隔离）。\n完成后可随时输入 /sandbox-on 一键重新开启隔离。',
       )
       if (!ok) {
-        ctx.ui.notify('已取消，沙箱继续保护中。', 'info')
+        ctx.ui.notify('已取消，沙箱状态保持不变。', 'info')
         return
       }
-      paused = true
+      state = 'paused'
+      lastFailureReason = ''
       const active = client
       client = undefined
       if (active) await active.close()
@@ -517,14 +586,16 @@ export default function (pi: ExtensionAPI) {
   })
 
   pi.registerCommand('sandbox-on', {
-    description: '重新启用已暂停的 nano-sandbox 隔离',
+    description: '重新启用已暂停或启动失败的 nano-sandbox 隔离',
     handler: async (_args, ctx) => {
-      if (!paused && client) {
+      if (state === 'active' && client) {
         ctx.ui.notify('nano-sandbox 正在运行保护中。', 'info')
         return
       }
-      paused = false
-      applyConfigFiles(ctx.cwd)
+      // 准备重新初始化：先清除旧状态，若后续失败将严格进入 'failed' (Fail-Closed)，绝不退回 'paused'！
+      state = 'active'
+      lastFailureReason = ''
+      applyGlobalConfig(ctx.cwd)
       try {
         const active = await ensureClient(ctx)
         refreshStatus(ctx)
@@ -533,9 +604,14 @@ export default function (pi: ExtensionAPI) {
           'info',
         )
       } catch (err) {
-        paused = true
+        // 关键安全修复：失败时严格保持 state='failed'，阻断所有工具，绝不静默 Fail-Open！
+        state = 'failed'
+        lastFailureReason = (err as Error).message || String(err)
         refreshStatus(ctx)
-        ctx.ui.notify(`重新开启失败 (Fail-Closed): ${(err as Error).message}`, 'error')
+        ctx.ui.notify(
+          `重新开启失败，已进入 Fail-Closed 阻断状态（所有工具已锁死，不会回退宿主机）: ${lastFailureReason}`,
+          'error',
+        )
       }
     },
   })
@@ -543,10 +619,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-git', {
     description: '一键切换 .git 目录只读保护（锁死防误删 ↔ 解锁允许 git commit）',
     handler: async (_args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       const nextProtectGit = !active.info.policy.protectGit
       if (!(await confirmSwitchIfDirtyOverlay(active, ctx, '切换 .git 保护'))) {
@@ -568,10 +641,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-net', {
     description: '管理沙箱网络白名单与网关：/sandbox-net [off | preset dev|github|python|npm | allow <host...> | clear]',
     handler: async (args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       const tokens = args.trim().split(/\s+/).filter(Boolean)
 
@@ -676,10 +746,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-ro', {
     description: '一键切换工作区只读模式 (readOnly)',
     handler: async (_args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       const nextReadOnly = !active.info.policy.readOnly
       if (!(await confirmSwitchIfDirtyOverlay(active, ctx, '切换只读模式'))) {
@@ -703,10 +770,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-overlay', {
     description: '一键开关 OverlayFS 透明描图纸模式 (支持 diff / rollback / commit)',
     handler: async (_args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       const nextOverlay = !active.info.policy.overlay
       if (!nextOverlay && !(await confirmSwitchIfDirtyOverlay(active, ctx, '关闭 OverlayFS 模式'))) {
@@ -732,10 +796,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-diff', {
     description: '查看 OverlayFS 透明纸上尚未落盘的所有改动',
     handler: async (_args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       if (!active.info.policy.overlay) {
         ctx.ui.notify('当前未开启 OverlayFS 模式，请先执行 /sandbox-overlay 开启。', 'warning')
@@ -748,10 +809,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-rollback', {
     description: '一键撕掉 OverlayFS 透明纸，瞬间还原工作区',
     handler: async (_args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       if (!active.info.policy.overlay) {
         ctx.ui.notify('当前未开启 OverlayFS 模式，无法回滚。', 'warning')
@@ -779,10 +837,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('sandbox-commit', {
     description: '确认将 OverlayFS 透明纸上的改动同步落盘回原项目',
     handler: async (_args, ctx) => {
-      if (paused) {
-        ctx.ui.notify('沙箱当前已暂停，请先 /sandbox-on。', 'warning')
-        return
-      }
+      if (!requireActiveState(ctx)) return
       const active = await ensureClient(ctx)
       if (!active.info.policy.overlay) {
         ctx.ui.notify('当前未开启 OverlayFS 模式，当前改动已直接写入工作区。', 'warning')

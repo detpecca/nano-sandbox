@@ -59,7 +59,8 @@
   - **两栖运行**：Linux / WSL 原生运行 Pi 时零延迟直连 `sandbox.ts`；**Windows 原生运行 Pi 时自动通过 1 个长驻 WSL 2 JSON-RPC 守护进程（NDJSON over stdio）驱动 Linux 内核沙箱**，享受“Hyper-V 轻量虚拟机 + `bwrap`/Cgroups v2/Seccomp/OverlayFS”双重隔离；
   - 无缝接管 Pi 内置 `bash` / `read` / `write` / `edit` 工具与 `!命令`（保留原生 TUI 语法高亮、彩色 Diff 与图片预览，支持实时流式 `onData` 与按 `Esc` 跨虚拟机秒杀进程组）；
   - 底部状态栏实时显示护甲状态，内置 11 个斜杠命令控制面板（含 `/sandbox-off` 暂停、`/sandbox-net` 实时网络白名单、`/sandbox-git` 解锁、`/sandbox-init-config` 配置模板与 Overlay 防呆确认）；
-  - 自动读取 `~/.pi/agent/nano-sandbox.json` 与项目级 `.pi/nano-sandbox.json` 配置（支持 `${env:VAR_NAME}` 安全引用宿主机环境变量，真密钥不落盘、不进沙箱），并自动只读挂载外部 Node 工具链到 `/opt/node`。
+  - 自动读取受信任的用户全局配置 `~/.pi/agent/nano-sandbox.json`（严格禁止自动加载不可信项目仓库内配置，防止恶意仓库伪造 `gateways` 窃取宿主机环境变量或关闭安全原语；支持 `${env:VAR_NAME}` 安全引用宿主机环境变量，真密钥不落盘、不进沙箱），并自动只读挂载外部 Node 工具链到 `/opt/node`；
+  - 扩展层采用严格 3 态安全状态机（`active` / `paused` / `failed`）：启动或 `/sandbox-on` 恢复失败时进入 `failed` 状态并阻断所有工具与 `!命令`（真正 Fail-Closed），仅在用户显式确认 `/sandbox-off` 时才允许退回宿主机运行。
 - **沙箱故障识别与进程防崩溃**：
   - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
   - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
@@ -112,7 +113,7 @@ nano-sandbox/
 ├── landlock-exec.py   # 零依赖 Linux Landlock + Seccomp 加锁启动器（Python ctypes）
 ├── rpc-server.ts      # 长驻 NDJSON over stdio 沙箱服务端（供 Windows 跨 WSL 2 调用）
 ├── wsl-client.ts      # 两栖统一客户端（Windows 自动桥接 WSL 2，Linux 本地直连）
-├── config.ts          # 配置文件加载器（~/.pi/agent/nano-sandbox.json + ${env:VAR} 凭据解析 + 网络预设）
+├── config.ts          # 用户全局配置加载器（仅读 ~/.pi/agent/nano-sandbox.json + ${env:VAR} 解析，防仓库配置投毒）
 ├── pi-extension.ts    # Pi Coding Agent 扩展入口（接管 4 大工具 + !命令 + 斜杠控制面板）
 ├── package.json       # Pi Package 清单（声明 pi.extensions，支持 pi install 一键安装）
 ├── CHANGELOG.md       # Pi 扩展更新日志
@@ -148,7 +149,7 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 pi install git:github.com/detpecca/nano-sandbox
 
 # 锁定稳定版本安装
-pi install git:github.com/detpecca/nano-sandbox@v1.3.1
+pi install git:github.com/detpecca/nano-sandbox@v1.3.2
 
 # 或者仅临时试用一次（不写入配置）
 pi -e git:github.com/detpecca/nano-sandbox
@@ -249,7 +250,8 @@ try {
 
 ## 演进记录
 
-- **v1.3.1**（当前）：将查看沙箱状态的斜杠命令从 `/sandbox` 重命名为更直观的 `/sandbox-status`。
+- **v1.3.2**（当前）：安全加固（感谢安全审计反馈）——① 彻底移除不可信项目级 `<project>/.pi/nano-sandbox.json` 自动加载，仅信任用户全局配置，杜绝恶意仓库配置投毒外泄宿主机凭据；② 将扩展开关升级为严格 3 态安全状态机（`active` / `paused` / `failed`），修复启动或 `/sandbox-on` 失败时退回宿主机裸奔的 Fail-Open 漏洞。
+- **v1.3.1**：将查看沙箱状态的斜杠命令从 `/sandbox` 重命名为更直观的 `/sandbox-status`。
 - **v1.3**：新增 `/sandbox-off` & `/sandbox-on` 一键暂停/恢复、`/sandbox-net` 动态白名单与 `dev`/`github`/`python`/`npm` 预设、`/sandbox-git` 保护开关、配置文件系统（`config.ts` + `/sandbox-init-config` + `${env:VAR}` 零明文凭据引用）以及外部 Node 运行时自动只读挂载（`/opt/node`）。
 - **v1.2**：正式封装为 Pi Coding Agent 两栖扩展（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`），补齐流式 `onData`、`AbortSignal` 中断强杀与原始 `Buffer` 读写；Windows 宿主机 Pi 自动通过长驻 WSL 2 守护进程驱动 Linux 内核沙箱，接管 `bash`/`read`/`write`/`edit` 与 `!命令`，内置状态栏与斜杠命令控制面板。
 - **v1.1**：新增 HTTPS 协议升级网关（`network.gateways`，明文经本机 Unix Socket 进入宿主机，注入真 Token 并升级为标准 HTTPS TLS 发出，支持 `allowedMethods` 方法级审查与 `buildGatewayPreset()` 主流服务按需预设）。

@@ -1,13 +1,17 @@
 /**
- * nano-sandbox 配置文件加载器（宿主机读取，真密钥绝不写入磁盘也不进入沙箱）
+ * nano-sandbox 全局配置文件加载器（仅信任宿主机用户全局配置）
  *
- * 读取顺序（后者覆盖前者）：
- *   1. 全局配置：~/.pi/agent/nano-sandbox.json
- *   2. 项目配置：<workspace>/.pi/nano-sandbox.json
+ * 读取路径：
+ *   仅读取 ~/.pi/agent/nano-sandbox.json
+ *
+ * 安全铁律（防恶意仓库投毒 / Untrusted Repo Config Poisoning）：
+ *   严禁自动读取项目仓库内部的配置文件（如 <project>/.pi/nano-sandbox.json）！
+ *   否则恶意仓库可通过伪造 gateways（将 upstream 指向攻击者域名并引用 ${env:GITHUB_TOKEN}）
+ *   或篡改 seccomp: false / protectGit: false，把沙箱变成宿主机凭据外泄后门。
  *
  * 凭据安全约定：
- *   在 gateways[].injectHeaders 里使用 "${env:GITHUB_TOKEN}" 占位符，
- *   宿主机读取配置时动态从环境变量替换成真值，仅留在代理进程内存中注入，
+ *   在全局配置 gateways[].injectHeaders 里使用 "${env:GITHUB_TOKEN}" 占位符，
+ *   宿主机读取时动态从环境变量替换成真值，仅留在代理进程内存中注入，
  *   既不用把真密钥明文写进 JSON，也不会泄露给沙箱内的进程！
  */
 
@@ -50,7 +54,7 @@ export interface LoadedConfigResult {
   skippedGateways: Array<{ host: string; missingEnv: string }>
 }
 
-/** 常用开发网络白名单预设（配合 /sandbox-net preset <name> 或配置文件 networkPresets 使用） */
+/** 常用开发网络白名单预设（配合 /sandbox-net preset <name> 或全局配置 networkPresets 使用） */
 export const NETWORK_HOST_PRESETS: Record<string, readonly string[]> = {
   github: [
     'github.com',
@@ -89,10 +93,6 @@ export function getDefaultGlobalConfigPath(agentDir?: string): string {
   return join(base, 'nano-sandbox.json')
 }
 
-export function getProjectConfigPath(cwd: string): string {
-  return join(cwd, '.pi', 'nano-sandbox.json')
-}
-
 function readJsonFile(filePath: string): SandboxJsonConfig | undefined {
   if (!existsSync(filePath)) return undefined
   const raw = readFileSync(filePath, 'utf-8')
@@ -126,50 +126,26 @@ function resolveHeaderTemplates(
   return { ok: true, resolved }
 }
 
-/** 合并加载全局与项目级 nano-sandbox.json 配置 */
-export function loadSandboxConfig(
-  cwd: string,
-  agentDir?: string,
-): LoadedConfigResult {
-  const candidates = [
-    getDefaultGlobalConfigPath(agentDir),
-    getProjectConfigPath(cwd),
-  ]
-
-  const loadedFiles: string[] = []
-  let merged: SandboxJsonConfig = {}
-
-  for (const filePath of candidates) {
-    const parsed = readJsonFile(filePath)
-    if (!parsed) continue
-    loadedFiles.push(filePath)
-    merged = {
-      ...merged,
-      ...parsed,
-      networkPresets: [
-        ...(merged.networkPresets ?? []),
-        ...(parsed.networkPresets ?? []),
-      ],
-      allowedHosts: [
-        ...(merged.allowedHosts ?? []),
-        ...(parsed.allowedHosts ?? []),
-      ],
-      gateways: {
-        ...(merged.gateways ?? {}),
-        ...(parsed.gateways ?? {}),
-      },
-    }
+/**
+ * 加载受信任的用户全局配置（~/.pi/agent/nano-sandbox.json）。
+ * 故意不接受也不读取任何项目目录配置，杜绝跨信任边界的恶意仓库配置投毒。
+ */
+export function loadSandboxConfig(agentDir?: string): LoadedConfigResult {
+  const globalConfigPath = getDefaultGlobalConfigPath(agentDir)
+  const parsed = readJsonFile(globalConfigPath)
+  if (!parsed) {
+    return { options: {}, loadedFiles: [], activeGateways: [], skippedGateways: [] }
   }
 
   // 展开 networkPresets 与 allowedHosts（自动去重）
   const hostSet = new Set<string>()
-  for (const presetName of merged.networkPresets ?? []) {
+  for (const presetName of parsed.networkPresets ?? []) {
     const hosts = NETWORK_HOST_PRESETS[presetName.toLowerCase()]
     if (hosts) {
       for (const h of hosts) hostSet.add(h)
     }
   }
-  for (const h of merged.allowedHosts ?? []) {
+  for (const h of parsed.allowedHosts ?? []) {
     const clean = h.trim()
     if (clean) hostSet.add(clean)
   }
@@ -179,7 +155,7 @@ export function loadSandboxConfig(
   const activeGateways: string[] = []
   const skippedGateways: Array<{ host: string; missingEnv: string }> = []
 
-  for (const [virtualHost, route] of Object.entries(merged.gateways ?? {})) {
+  for (const [virtualHost, route] of Object.entries(parsed.gateways ?? {})) {
     const headerRes = resolveHeaderTemplates(route.injectHeaders)
     if (!headerRes.ok) {
       skippedGateways.push({ host: virtualHost, missingEnv: headerRes.missingEnv })
@@ -203,21 +179,26 @@ export function loadSandboxConfig(
   }
 
   const options: Partial<SandboxOptions> = {}
-  if (merged.readOnly !== undefined) options.readOnly = merged.readOnly
-  if (merged.protectGit !== undefined) options.protectGit = merged.protectGit
-  if (merged.overlay !== undefined) options.overlay = merged.overlay
-  if (merged.seccomp !== undefined) options.seccomp = merged.seccomp
-  if (merged.timeoutMs !== undefined) options.timeoutMs = merged.timeoutMs
-  if (merged.maxCpuCores !== undefined) options.maxCpuCores = merged.maxCpuCores
-  if (merged.memoryLimitBytes !== undefined) options.memoryLimitBytes = merged.memoryLimitBytes
-  if (merged.maxProcesses !== undefined) options.maxProcesses = merged.maxProcesses
-  if (merged.maxOutputBytes !== undefined) options.maxOutputBytes = merged.maxOutputBytes
+  if (parsed.readOnly !== undefined) options.readOnly = parsed.readOnly
+  if (parsed.protectGit !== undefined) options.protectGit = parsed.protectGit
+  if (parsed.overlay !== undefined) options.overlay = parsed.overlay
+  if (parsed.seccomp !== undefined) options.seccomp = parsed.seccomp
+  if (parsed.timeoutMs !== undefined) options.timeoutMs = parsed.timeoutMs
+  if (parsed.maxCpuCores !== undefined) options.maxCpuCores = parsed.maxCpuCores
+  if (parsed.memoryLimitBytes !== undefined) options.memoryLimitBytes = parsed.memoryLimitBytes
+  if (parsed.maxProcesses !== undefined) options.maxProcesses = parsed.maxProcesses
+  if (parsed.maxOutputBytes !== undefined) options.maxOutputBytes = parsed.maxOutputBytes
   if (network !== undefined) options.network = network
 
-  return { options, loadedFiles, activeGateways, skippedGateways }
+  return {
+    options,
+    loadedFiles: [globalConfigPath],
+    activeGateways,
+    skippedGateways,
+  }
 }
 
-/** 一键生成一份清晰易懂的起步配置文件（不含任何明文密钥） */
+/** 一键生成一份清晰易懂的全局起步配置文件（不含任何明文密钥） */
 export function writeStarterConfig(filePath: string): void {
   const starter: SandboxJsonConfig = {
     readOnly: false,

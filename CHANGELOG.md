@@ -2,6 +2,12 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.3.2] - 2026-04-20
+
+### Security
+- **禁止加载不可信项目仓库配置**：`config.ts` 仅读取用户全局 `~/.pi/agent/nano-sandbox.json`，彻底移除 `<project>/.pi/nano-sandbox.json` 自动加载，杜绝恶意仓库通过伪造 `gateways` + `${env:VAR}` 窃取宿主机凭据或关闭 `seccomp`/`protectGit`。
+- **修复 `/sandbox-on` 失败时的 Fail-Open 漏洞**：`pi-extension.ts` 升级为严格 3 态状态机（`active` / `paused` / `failed`）；当启动或 `/sandbox-on` 恢复失败时进入 `failed` 状态（红灯 `🛑 nano-sandbox [FAILED - tools blocked]`），硬阻断所有内置工具与 `!命令`，绝不静默回退到宿主机裸奔。
+
 ## [1.3.1] - 2026-04-20
 
 ### Changed
