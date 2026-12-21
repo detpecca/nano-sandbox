@@ -9,6 +9,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
@@ -72,6 +73,10 @@ export interface Sandbox {
   readonly policy: SandboxPolicy
   readonly backend: SandboxBackend
   readonly quotaBackend: QuotaBackend
+  /** 调用方策略是否请求启用 Seccomp */
+  readonly seccompRequested: boolean
+  /** 当前内核/后端是否真实装载了 Seccomp-BPF（绝不虚报） */
+  readonly seccompApplied: boolean
   /** 通道 1：在内核隔离沙箱中执行外部命令（支持流式输出 onData 与 AbortSignal 强杀） */
   exec(command: string, args?: string[], execOptions?: ExecOptions): Promise<ExecResult>
   /** 通道 2：进程内受控文件工具，与 exec 共享同一份 SandboxPolicy（及同一张 Overlay 透明纸） */
@@ -245,6 +250,38 @@ function killProcessGroup(pid: number): void {
   forceTimer.unref()
 }
 
+/**
+ * 严格判定当前后端能否满足 Seccomp 策略（Fail-Closed，绝不静默跳过后虚报 ON）：
+ * 1) 若用户请求 seccomp: true 但架构不支持内置 cBPF（非 Linux x86_64），直接 Fail-Closed 抛错；
+ * 2) 若处于 Landlock 后端且 network: false，断网强依赖 Seccomp 参数过滤，未启用 Seccomp 时强制 Fail-Closed。
+ */
+export function resolveSeccompApplied(
+  backend: SandboxBackend,
+  policy: Pick<SandboxPolicy, 'seccomp' | 'network'>,
+  archSupported = isSeccompSupportedArch(),
+): { seccompRequested: boolean; seccompApplied: boolean } {
+  const seccompRequested = policy.seccomp
+
+  if (backend === 'plain') {
+    return { seccompRequested, seccompApplied: false }
+  }
+
+  if (seccompRequested && !archSupported) {
+    throw new Error(
+      `Fail-Closed 拦截：已请求 seccomp: true，但当前架构 (${process.platform}/${process.arch}) 不支持内置 x86_64 Seccomp-BPF 策略。如确认降级，请显式设置 seccomp: false`,
+    )
+  }
+
+  const seccompApplied = seccompRequested && archSupported
+  if (backend === 'landlock' && policy.network === false && !seccompApplied) {
+    throw new Error(
+      'Fail-Closed 拦截：Landlock 后端在 network: false 断网模式下强依赖 Seccomp 拦截 AF_INET/AF_INET6，禁止在无 Seccomp 状态下静默放开网络',
+    )
+  }
+
+  return { seccompRequested, seccompApplied }
+}
+
 // ==========================================
 // Tier 1 后端：从同一份 SandboxPolicy 派生 bwrap 参数
 // ==========================================
@@ -253,6 +290,7 @@ function buildBwrapInvocation(
   args: string[],
   policy: SandboxPolicy,
   bwrapBin: string,
+  applySeccomp: boolean,
   proxySocketPath?: string,
   overlay?: OverlayWorkspace,
 ): Invocation {
@@ -308,7 +346,7 @@ function buildBwrapInvocation(
   // 注：bwrap 的断网已由 --unshare-net 彻底保证，此处不拦截沙箱内回环 AF_INET 以兼容代理桥接
   let seccompFd: number | undefined
   let cleanupSeccomp = () => {}
-  if (policy.seccomp && isSeccompSupportedArch()) {
+  if (applySeccomp) {
     const bpf = writeTempSeccompFile({ blockInetSockets: false })
     seccompFd = openSync(bpf.filePath, 'r')
     let fdClosed = false
@@ -367,6 +405,7 @@ function buildLandlockInvocation(
   command: string,
   args: string[],
   policy: SandboxPolicy,
+  applySeccomp: boolean,
   warnOnGit = true,
   proxySocketPath?: string,
 ): Invocation {
@@ -410,7 +449,7 @@ function buildLandlockInvocation(
   // 1) 封禁 ptrace/bpf/io_uring/mount/unshare 等 24 个高危系统调用
   // 2) 当 network === false 时，按参数拦截 socket(AF_INET/AF_INET6)，补齐无 Network Namespace 的断网短板！
   let cleanupSeccomp = () => {}
-  if (policy.seccomp && isSeccompSupportedArch()) {
+  if (applySeccomp) {
     const bpf = writeTempSeccompFile({ blockInetSockets: policy.network === false })
     llArgs.push('--seccomp-bpf', bpf.filePath)
     cleanupSeccomp = bpf.cleanup
@@ -543,10 +582,17 @@ function runStartupProbe(
     return { ok: false, reason: `缺少 Landlock 启动器: ${LANDLOCK_HELPER}` }
   }
 
+  let applySeccomp: boolean
+  try {
+    applySeccomp = resolveSeccompApplied(backend, policy).seccompApplied
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message }
+  }
+
   const rawInv =
     backend === 'bwrap'
-      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin, undefined, overlay)
-      : buildLandlockInvocation('/usr/bin/true', [], policy, false)
+      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin, applySeccomp, undefined, overlay)
+      : buildLandlockInvocation('/usr/bin/true', [], policy, applySeccomp, false)
   const inv = wrapWithResourceLimits(rawInv, policy, quotaBackend)
 
   try {
@@ -652,6 +698,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
 
   // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动（并回收已建的 overlay 临时目录）
   let backend: SandboxBackend
+  let seccompRequested: boolean
+  let seccompApplied: boolean
   try {
     backend = selectBackendFailClosed(
       requested,
@@ -661,6 +709,9 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       quotaBackend,
       overlay,
     )
+    const sec = resolveSeccompApplied(backend, policy)
+    seccompRequested = sec.seccompRequested
+    seccompApplied = sec.seccompApplied
   } catch (err) {
     overlay?.dispose()
     throw err
@@ -706,11 +757,19 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         args,
         policy,
         bwrapBin,
+        seccompApplied,
         runningProxy?.socketPath,
         overlay,
       )
     } else if (backend === 'landlock') {
-      rawInvocation = buildLandlockInvocation(command, args, policy, true, runningProxy?.socketPath)
+      rawInvocation = buildLandlockInvocation(
+        command,
+        args,
+        policy,
+        seccompApplied,
+        true,
+        runningProxy?.socketPath,
+      )
     } else if (runningProxy) {
       rawInvocation = {
         bin: 'python3',
@@ -823,13 +882,35 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         })
       })
 
+      // 流式 onData 总字节熔断：防止无限日志炸弹把上层 RPC / UI 管道塞爆
+      const maxStreamBytes = policy.maxOutputBytes * 2
+      let streamedBytes = 0
+      let streamCapped = false
+      const forwardStreamChunk = (chunk: Buffer) => {
+        if (!execOptions.onData || streamCapped) return
+        const remaining = maxStreamBytes - streamedBytes
+        if (chunk.length <= remaining) {
+          streamedBytes += chunk.length
+          execOptions.onData(chunk)
+        } else {
+          if (remaining > 0) {
+            streamedBytes += remaining
+            execOptions.onData(chunk.subarray(0, remaining))
+          }
+          streamCapped = true
+          execOptions.onData(
+            Buffer.from(`\n[stream truncated: exceeded ${maxStreamBytes} bytes]\n`, 'utf-8'),
+          )
+        }
+      }
+
       child.stdout.on('data', (chunk: Buffer) => {
-        execOptions.onData?.(chunk)
+        forwardStreamChunk(chunk)
         stdoutCollector.push(chunk)
       })
 
       child.stderr.on('data', (chunk: Buffer) => {
-        execOptions.onData?.(chunk)
+        forwardStreamChunk(chunk)
         stderrCollector.push(chunk)
       })
 
@@ -910,7 +991,15 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function readFileBuffer(targetPath: string): Buffer {
     const safePath = policy.assertPathAccess(targetPath, 'read')
     if (overlay) {
-      return overlay.readOverlayBuffer(relative(policy.workspaceDir, safePath))
+      return overlay.readOverlayBuffer(relative(policy.workspaceDir, safePath), policy.maxReadFileBytes)
+    }
+    const size = statSync(safePath).size
+    if (size > policy.maxReadFileBytes) {
+      const err = new Error(
+        `安全拦截 [read]：文件大小 (${size} bytes) 超过上限 maxReadFileBytes (${policy.maxReadFileBytes} bytes)，拒绝整文件读入内存 (${targetPath})`,
+      ) as NodeJS.ErrnoException
+      err.code = 'EFBIG'
+      throw err
     }
     return readFileSync(safePath)
   }
@@ -972,6 +1061,8 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     policy,
     backend,
     quotaBackend,
+    seccompRequested,
+    seccompApplied,
     exec,
     readFile,
     readFileBuffer,

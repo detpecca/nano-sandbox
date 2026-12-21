@@ -54,10 +54,12 @@
 - **Seccomp-BPF 系统调用黑名单过滤（`seccomp: true`，默认开启，零依赖）**：
   - `seccomp.ts` 纯手工编译 Linux x86_64 原生 cBPF 字节码（首先校验 `AUDIT_ARCH_X86_64` 防 32 位 `int 0x80` 兼容层绕过），同时赋能 `bwrap --seccomp 3` 与 `landlock-exec.py`；
   - 默认封禁 24 个高危逃逸与跨进程窃密系统调用（`ptrace`、`process_vm_readv/writev`、`bpf`、`io_uring_setup`、`userfaultfd`、`mount`、`unshare`、`setns`、`keyctl`、`open_by_handle_at`、`init_module`、`kexec_load`、`reboot` 等），命中统一返回 `EPERM`，绝不误伤 `sh` / `python` / `node` / `git` / `curl`；
-  - **Landlock 降级补强**：在无 Network Namespace 的 `Landlock` 模式且 `network: false` 时，自动追加参数级 BPF 规则拦截 `socket(AF_INET)` 与 `socket(AF_INET6)`（放行 `AF_UNIX`），在降级环境下依然实现**内核级彻底断网**。
+  - **严格架构 Fail-Closed 与如实上报**：非 x86_64 架构请求 `seccomp: true` 时默认直接 Fail-Closed 抛错而非静默跳过；分开上报 `seccompRequested` 与 `seccompApplied` 绝不虚报状态；
+  - **Landlock 降级补强**：在无 Network Namespace 的 `Landlock` 模式且 `network: false` 时，自动追加参数级 BPF 规则拦截 `socket(AF_INET)` 与 `socket(AF_INET6)`（放行 `AF_UNIX`），且严禁在无 Seccomp 状态下静默放开网络。
 - **Pi Coding Agent 扩展集成（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`）**：
   - **两栖运行**：Linux / WSL 原生运行 Pi 时零延迟直连 `sandbox.ts`；**Windows 原生运行 Pi 时自动通过 1 个长驻 WSL 2 JSON-RPC 守护进程（NDJSON over stdio）驱动 Linux 内核沙箱**，享受“Hyper-V 轻量虚拟机 + `bwrap`/Cgroups v2/Seccomp/OverlayFS”双重隔离；
-  - 无缝接管 Pi 内置 `bash` / `read` / `write` / `edit` 工具与 `!命令`（保留原生 TUI 语法高亮、彩色 Diff 与图片预览，支持实时流式 `onData` 与按 `Esc` 跨虚拟机秒杀进程组）；
+  - 无缝接管 Pi 内置 `bash` / `read` / `write` / `edit` 工具与 `!命令`（保留原生 TUI 语法高亮、彩色 Diff 与图片预览，支持实时流式 `onData` 与按 `Esc` 跨虚拟机秒杀进程组）；并通过 `tool_call` 统一兜底拦截宿主机 `powershell` 与越界的 `grep`/`find`/`ls`；
+  - 具备 RPC 事务化重配置、活跃任务并发锁、优雅停机清理、代际锁（`generation`）、单文件读上限（`maxReadFileBytes` 默认 16MB）、32MB 单帧限制、`drain` 背压与流式总量熔断；
   - 底部状态栏实时显示护甲状态，内置 11 个斜杠命令控制面板（含 `/sandbox-off` 暂停、`/sandbox-net` 实时网络白名单、`/sandbox-git` 解锁、`/sandbox-init-config` 配置模板与 Overlay 防呆确认）；
   - 自动读取受信任的用户全局配置 `~/.pi/agent/nano-sandbox.json`（严格禁止自动加载不可信项目仓库内配置，防止恶意仓库伪造 `gateways` 窃取宿主机环境变量或关闭安全原语；支持 `${env:VAR_NAME}` 安全引用宿主机环境变量，真密钥不落盘、不进沙箱），并自动只读挂载外部 Node 工具链到 `/opt/node`；
   - 扩展层采用严格 3 态安全状态机（`active` / `paused` / `failed`）：启动或 `/sandbox-on` 恢复失败时进入 `failed` 状态并阻断所有工具与 `!命令`（真正 Fail-Closed），仅在用户显式确认 `/sandbox-off` 时才允许退回宿主机运行。
@@ -117,6 +119,8 @@ nano-sandbox/
 ├── pi-extension.ts    # Pi Coding Agent 扩展入口（接管 4 大工具 + !命令 + 斜杠控制面板）
 ├── package.json       # Pi Package 清单（声明 pi.extensions，支持 pi install 一键安装）
 ├── CHANGELOG.md       # Pi 扩展更新日志
+├── LICENSE            # MIT 开源许可证
+├── security.test.ts   # 零依赖自动化对抗与安全回归测试套件（node:test）
 ├── demo.ts            # 全套越狱与安全一致性验证实验（11 大安全实验）
 ├── .gitignore
 └── README.md
@@ -128,11 +132,15 @@ nano-sandbox/
 
 ### 运行环境要求
 - Linux 或 Windows WSL 2（内核 ≥ 5.13 支持 Landlock）
-- Node.js ≥ 22.6（原生支持直接执行 `.ts` 文件，无需安装依赖或编译）
-- 可选：`bubblewrap` (`bwrap`) 用于 Tier 1 隔离，`python3` 用于 Tier 2 Landlock 降级
+- Node.js ≥ 22.19（原生支持直接执行 `.ts` 文件与 `node:test`，无需安装依赖或编译）
+- 可选：`bubblewrap` (`bwrap`) 用于 Tier 1 隔离，`python3` 用于 Tier 2 Landlock 与代理桥接
 
-### 运行安全实验
+### 运行对抗测试与安全实验
 ```bash
+# 运行自动化对抗与回归测试套件（Windows 与 Linux 均可直接运行）
+node --test security.test.ts
+
+# 运行全部 11 大越狱演示实验（Linux / WSL）
 node demo.ts
 ```
 
@@ -149,7 +157,7 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 pi install git:github.com/detpecca/nano-sandbox
 
 # 锁定稳定版本安装
-pi install git:github.com/detpecca/nano-sandbox@v1.3.2
+pi install git:github.com/detpecca/nano-sandbox@v1.4.0
 
 # 或者仅临时试用一次（不写入配置）
 pi -e git:github.com/detpecca/nano-sandbox
@@ -230,18 +238,21 @@ try {
 
 ---
 
-## 已知边界与内核特性说明
+## 已知边界与安全定位说明
 
-1. **Landlock 与可写目录下的 `.git` 保护**：
+1. **工具级隔离（Pi Extension） vs 整进程完全隔离（Docker / VM）**：
+   - 作为 Pi 扩展运行时，`nano-sandbox` 隔离的是模型发起的 **内置工具调用**（`bash` / `read` / `write` / `edit` / `!命令`，并兜底阻断 `powershell` 与越界的 `grep`/`find`/`ls`）；
+   - **Pi 主进程自身以及其他用户自行加载的第三方扩展/MCP 仍运行在宿主机权限下**。如果需要把整个 Pi 进程（含所有第三方扩展）完全关进硬边界，请将整个 Pi 放进 Docker 容器、Docker Sandboxes 或轻量虚拟机中运行。
+2. **Landlock 与可写目录下的 `.git` 保护**：
    Linux Landlock 是纯白名单叠加模型（只支持权限并集，不支持在已放行的可写父目录下对子目录做 `deny` 减法）。因此：
    - `bwrap` 模式下，`exec` 与 `writeFile`/`editFile` 均可 100% 锁死 `.git`；
    - 降级到 `Landlock` 时，进程内 `writeFile`/`editFile` 仍会拦截 `.git` 写入，但 `exec` 子进程在可写模式下无法单独撤销 `.git` 写权限（若只需查代码，开启 `readOnly: true` 即可在 `Landlock` 下连同 `.git` 全部锁死）。
-2. **WSL 2 跨盘挂载 (`/mnt/*`) 与 Landlock**：
+3. **WSL 2 跨盘挂载 (`/mnt/*`) 与 Landlock**：
    Landlock 规则绑定在 Linux 内核的 `struct inode` 对象上。WSL 2 访问 Windows 盘的 `/mnt/c`、`/mnt/d` 走 `9p/drvfs` 文件系统，inode 缓存行为与原生 Linux 文件系统不同，建议在 Landlock 模式下使用原生 Linux 路径（如 `/tmp/...` 或 `/home/...`）。
-3. **配额后端 `cgroup-v2` vs `rlimit` 差异**：
+4. **配额后端 `cgroup-v2` vs `rlimit` 差异**：
    - 在开启 `systemd` 的 Linux / WSL 2 上，自动启用无特权 **Cgroups v2**（`systemd-run --user --scope`），可对**整棵进程树总物理内存**与**最大进程数（防 Fork 炸弹）**精准封顶；
    - 在无 `systemd` 的容器环境中自动降级为 `rlimit`（`taskset + prlimit`），此时内存上限按单进程虚拟内存（`RLIMIT_AS`）计算，且无法安全限制单沙箱进程总数（因 `RLIMIT_NPROC` 按宿主机整个用户统计）。
-4. **正向代理 vs HTTPS 协议升级网关**：
+5. **正向代理 vs HTTPS 协议升级网关**：
    - 正向 HTTPS `CONNECT` 隧道端到端加密，仅审查目标域名/IP 而不修改密文 Header；
    - 若需向真实 `https://` 上游注入真 Token 或做 HTTP 方法级拦截（如仅允许 `GET`），请使用 `network.gateways`（或 `buildGatewayPreset()`），让沙箱通过本机 Unix Socket 访问 `http://<virtualHost>`，由宿主机注入真凭据并升级为标准 TLS `https://` 发出。
    - 在降级到 `Landlock` 模式时，因缺少独立 Network Namespace，代理无法阻止恶意进程主动忽略 `HTTP_PROXY` 直连外网（强网络隔离需配合 `bwrap`；在 `network: false` 纯断网模式下则已通过 Seccomp 参数过滤拦截 `AF_INET`/`AF_INET6`）。
@@ -250,7 +261,8 @@ try {
 
 ## 演进记录
 
-- **v1.3.2**（当前）：安全加固（感谢安全审计反馈）——① 彻底移除不可信项目级 `<project>/.pi/nano-sandbox.json` 自动加载，仅信任用户全局配置，杜绝恶意仓库配置投毒外泄宿主机凭据；② 将扩展开关升级为严格 3 态安全状态机（`active` / `paused` / `failed`），修复启动或 `/sandbox-on` 失败时退回宿主机裸奔的 Fail-Open 漏洞。
+- **v1.4.0**（当前）：全面稳健性与对抗加固——① Seccomp 非 x86_64 严格 Fail-Closed 并区分 `seccompRequested`/`seccompApplied`；② 通过 `tool_call` 封堵未接管的 `powershell` 与越界 `grep`/`find`/`ls`；③ RPC 生命周期锁、事务化重配置、优雅停机与代际锁；④ 大文件读取上限（`maxReadFileBytes`）、单帧上限、`drain` 背压与流式总量熔断；⑤ 新增 `security.test.ts` 对抗测试套件、正式 MIT `LICENSE` 与安全边界说明。
+- **v1.3.2**：安全加固（感谢安全审计反馈）——① 彻底移除不可信项目级 `<project>/.pi/nano-sandbox.json` 自动加载，仅信任用户全局配置，杜绝恶意仓库配置投毒外泄宿主机凭据；② 将扩展开关升级为严格 3 态安全状态机（`active` / `paused` / `failed`），修复启动或 `/sandbox-on` 失败时退回宿主机裸奔的 Fail-Open 漏洞。
 - **v1.3.1**：将查看沙箱状态的斜杠命令从 `/sandbox` 重命名为更直观的 `/sandbox-status`。
 - **v1.3**：新增 `/sandbox-off` & `/sandbox-on` 一键暂停/恢复、`/sandbox-net` 动态白名单与 `dev`/`github`/`python`/`npm` 预设、`/sandbox-git` 保护开关、配置文件系统（`config.ts` + `/sandbox-init-config` + `${env:VAR}` 零明文凭据引用）以及外部 Node 运行时自动只读挂载（`/opt/node`）。
 - **v1.2**：正式封装为 Pi Coding Agent 两栖扩展（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`），补齐流式 `onData`、`AbortSignal` 中断强杀与原始 `Buffer` 读写；Windows 宿主机 Pi 自动通过长驻 WSL 2 守护进程驱动 Linux 内核沙箱，接管 `bash`/`read`/`write`/`edit` 与 `!命令`，内置状态栏与斜杠命令控制面板。

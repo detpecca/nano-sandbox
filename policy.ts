@@ -40,6 +40,8 @@ export interface PolicyInput {
   memoryLimitBytes?: number
   /** 限制单文件最大写入字节数（默认 32MB，通过 prlimit --fsize 防止写爆磁盘） */
   maxFileSizeBytes?: number
+  /** 限制进程内 readFileBuffer 单次可读取的最大文件字节数（默认 16MB，防止大文件 OOM 与 RPC 撑爆） */
+  maxReadFileBytes?: number
   /** 限制沙箱内最大进程/线程总数（默认 64，Cgroups v2 下通过 TasksMax 防 Fork 炸弹） */
   maxProcesses?: number
   /**
@@ -63,6 +65,7 @@ export interface SandboxPolicy {
   readonly maxCpuCores: number
   readonly memoryLimitBytes: number
   readonly maxFileSizeBytes: number
+  readonly maxReadFileBytes: number
   readonly maxProcesses: number
   readonly seccomp: boolean
   readonly extraEnv?: Readonly<Record<string, string>>
@@ -217,6 +220,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const maxCpuCores = Math.min(hostCpus, Math.max(1, Math.floor(input.maxCpuCores ?? 1)))
   const memoryLimitBytes = Math.max(16 * 1024 * 1024, input.memoryLimitBytes ?? 512 * 1024 * 1024)
   const maxFileSizeBytes = Math.max(1024 * 1024, input.maxFileSizeBytes ?? 32 * 1024 * 1024)
+  const maxReadFileBytes = Math.max(4096, input.maxReadFileBytes ?? 16 * 1024 * 1024)
   const maxProcesses = Math.max(8, Math.floor(input.maxProcesses ?? 64))
   const seccomp = input.seccomp ?? true
   const extraEnv = input.extraEnv ? Object.freeze({ ...input.extraEnv }) : undefined
@@ -263,6 +267,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     maxCpuCores,
     memoryLimitBytes,
     maxFileSizeBytes,
+    maxReadFileBytes,
     maxProcesses,
     seccomp,
     extraEnv,

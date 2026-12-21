@@ -1,8 +1,8 @@
 /**
  * 统一两栖沙箱客户端：
- * - 在 Linux / WSL 原生环境：直接本地调用 createSandbox()（零进程开销）
+ * - 在 Linux / WSL 原生环境：直接本地调用 createSandbox()（零进程开销，事务化 reconfigure）
  * - 在 Windows 宿主机环境  ：拉起 1 个长驻 WSL 2 子进程运行 rpc-server.ts，
- *                            走 NDJSON over stdio，支持流式 onData、Esc Abort 与路径自动转换
+ *                            走 NDJSON over stdio，支持流式 onData、Esc Abort、背压控制与帧上限保护
  */
 
 import { spawn } from 'node:child_process'
@@ -13,10 +13,14 @@ import { fileURLToPath } from 'node:url'
 import type { OverlayDiff } from './overlay.ts'
 import type { ExecOptions, ExecResult, QuotaBackend, SandboxBackend, SandboxOptions } from './sandbox.ts'
 
+const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024 // 32MB 单帧硬上限
+
 export interface SandboxInfo {
   transport: 'local' | 'wsl'
   backend: SandboxBackend
   quotaBackend: QuotaBackend
+  seccompRequested: boolean
+  seccompApplied: boolean
   policy: {
     workspaceDir: string
     readOnly: boolean
@@ -27,6 +31,7 @@ export interface SandboxInfo {
     timeoutMs: number
     maxCpuCores: number
     memoryLimitBytes: number
+    maxReadFileBytes: number
     maxProcesses: number
   }
 }
@@ -54,7 +59,6 @@ const RPC_SERVER_HOST_PATH = resolve(CURRENT_DIR, 'rpc-server.ts')
  */
 export function windowsPathToWsl(inputPath: string): string {
   const trimmed = inputPath.trim()
-  // 处理像 D:\foo\bar 或 D:/foo/bar 或 D:
   const driveMatch = /^([a-zA-Z]):(?:[\\/](.*))?$/.exec(trimmed)
   if (driveMatch) {
     const drive = driveMatch[1].toLowerCase()
@@ -99,6 +103,7 @@ async function createWslRpcClient(
   >()
   const stderrLines: string[] = []
   let closed = false
+  let writeChain: Promise<void> = Promise.resolve()
 
   proc.stderr.on('data', (chunk: Buffer) => {
     const text = chunk.toString('utf-8').trim()
@@ -128,6 +133,11 @@ async function createWslRpcClient(
 
   const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
   rl.on('line', (line) => {
+    if (Buffer.byteLength(line, 'utf-8') > MAX_RPC_LINE_BYTES) {
+      failAllPending(`收到超过 ${MAX_RPC_LINE_BYTES} bytes 的异常 RPC 响应帧，已断开连接`)
+      proc.kill()
+      return
+    }
     const trimmed = line.trim()
     if (!trimmed) return
     let msg: any
@@ -156,11 +166,30 @@ async function createWslRpcClient(
     }
   })
 
-  function sendRaw(frame: Record<string, unknown>): void {
+  /** 带单帧上限与 drain 背压控制的串行 stdin 写入 */
+  function sendRaw(frame: Record<string, unknown>): Promise<void> {
     if (closed || !proc.stdin.writable) {
-      throw new Error('WSL 沙箱守护进程已关闭')
+      return Promise.reject(new Error('WSL 沙箱守护进程已关闭'))
     }
-    proc.stdin.write(`${JSON.stringify(frame)}\n`)
+    const payload = `${JSON.stringify(frame)}\n`
+    if (Buffer.byteLength(payload, 'utf-8') > MAX_RPC_LINE_BYTES) {
+      return Promise.reject(new Error(`RPC 请求帧超过上限 (${MAX_RPC_LINE_BYTES} bytes)`))
+    }
+    writeChain = writeChain.then(
+      () =>
+        new Promise<void>((resolveWrite, rejectWrite) => {
+          if (closed || !proc.stdin.writable) {
+            rejectWrite(new Error('WSL 沙箱守护进程已关闭'))
+            return
+          }
+          if (proc.stdin.write(payload)) {
+            resolveWrite()
+          } else {
+            proc.stdin.once('drain', resolveWrite)
+          }
+        }),
+    )
+    return writeChain
   }
 
   function call<T>(
@@ -175,11 +204,9 @@ async function createWslRpcClient(
       }
       const id = nextId++
       const onAbort = () => {
-        try {
-          sendRaw({ id: nextId++, method: 'abort', params: { targetId: id } })
-        } catch {
+        void sendRaw({ id: nextId++, method: 'abort', params: { targetId: id } }).catch(() => {
           // 进程已关闭则忽略
-        }
+        })
       }
 
       if (hooks?.signal) {
@@ -202,13 +229,12 @@ async function createWslRpcClient(
         },
       })
 
-      try {
-        sendRaw({ id, method, params })
-      } catch (err) {
-        pending.delete(id)
-        hooks?.signal?.removeEventListener('abort', onAbort)
-        rejectPromise(err as Error)
-      }
+      void sendRaw({ id, method, params }).catch((err) => {
+        if (pending.delete(id)) {
+          hooks?.signal?.removeEventListener('abort', onAbort)
+          rejectPromise(err as Error)
+        }
+      })
     })
   }
 
@@ -301,27 +327,48 @@ async function createWslRpcClient(
 
     async close() {
       if (closed) return
+      // 先通过 dispose 优雅通知 WSL 端 abort 全部活跃进程并等待进程组清理完成
       try {
-        await call('dispose')
+        await Promise.race([
+          call('dispose'),
+          new Promise((r) => setTimeout(r, 2500)),
+        ])
       } catch {
         // 忽略关闭期错误
       }
       closed = true
       proc.stdin.end()
-      proc.kill()
+      await new Promise<void>((resolveExit) => {
+        if (proc.exitCode !== null || proc.killed) {
+          resolveExit()
+          return
+        }
+        const timer = setTimeout(() => {
+          proc.kill()
+          resolveExit()
+        }, 1000)
+        proc.once('exit', () => {
+          clearTimeout(timer)
+          resolveExit()
+        })
+      })
     },
   }
 }
 
-/** 构造本地 Linux 零延迟客户端（运行在 Linux / WSL 原生环境时使用） */
+/** 构造本地 Linux 零延迟客户端（运行在 Linux / WSL 原生环境时使用，事务化重配置） */
 async function createLocalClient(initialOptions: SandboxOptions): Promise<SandboxClient> {
   const { createSandbox } = await import('./sandbox.ts')
   let sb = createSandbox(initialOptions)
+  let activeExecCount = 0
+  let closed = false
 
   const makeInfo = (): SandboxInfo => ({
     transport: 'local',
     backend: sb.backend,
     quotaBackend: sb.quotaBackend,
+    seccompRequested: sb.seccompRequested,
+    seccompApplied: sb.seccompApplied,
     policy: {
       workspaceDir: sb.policy.workspaceDir,
       readOnly: sb.policy.readOnly,
@@ -332,6 +379,7 @@ async function createLocalClient(initialOptions: SandboxOptions): Promise<Sandbo
       timeoutMs: sb.policy.timeoutMs,
       maxCpuCores: sb.policy.maxCpuCores,
       memoryLimitBytes: sb.policy.memoryLimitBytes,
+      maxReadFileBytes: sb.policy.maxReadFileBytes,
       maxProcesses: sb.policy.maxProcesses,
     },
   })
@@ -344,14 +392,27 @@ async function createLocalClient(initialOptions: SandboxOptions): Promise<Sandbo
     },
 
     async reconfigure(options: SandboxOptions) {
-      sb.dispose()
-      sb = createSandbox(options)
+      if (closed) throw new Error('沙箱已关闭')
+      if (activeExecCount > 0) {
+        throw new Error(`当前有 ${activeExecCount} 个命令正在执行，请先等待完成或中止后再重配置沙箱`)
+      }
+      // 事务化创建：新实例创建并过探针后，再切换引用并销毁旧实例
+      const next = createSandbox(options)
+      const prev = sb
+      sb = next
+      prev.dispose()
       currentInfo = makeInfo()
       return currentInfo
     },
 
-    exec(command: string, args: string[] = [], execOptions: ExecOptions = {}) {
-      return sb.exec(command, args, execOptions)
+    async exec(command: string, args: string[] = [], execOptions: ExecOptions = {}) {
+      if (closed) throw new Error('沙箱已关闭')
+      activeExecCount++
+      try {
+        return await sb.exec(command, args, execOptions)
+      } finally {
+        activeExecCount--
+      }
     },
 
     async readFileBuffer(targetPath: string) {
@@ -375,14 +436,17 @@ async function createLocalClient(initialOptions: SandboxOptions): Promise<Sandbo
     },
 
     async rollback() {
+      if (activeExecCount > 0) throw new Error('命令正在执行中，禁止并发 rollback')
       sb.rollback()
     },
 
     async commit() {
+      if (activeExecCount > 0) throw new Error('命令正在执行中，禁止并发 commit')
       return sb.commit()
     },
 
     async close() {
+      closed = true
       sb.dispose()
     },
   }

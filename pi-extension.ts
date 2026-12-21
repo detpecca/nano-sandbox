@@ -20,7 +20,7 @@
  * - /sandbox-init-config  一键在 ~/.pi/agent/nano-sandbox.json 生成配置模板
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type {
   BashOperations,
@@ -71,6 +71,48 @@ const SIGNAL_NUMBERS: Record<string, number> = {
 
 function escapeSingleQuotes(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+const GUARDED_BUILTIN_TOOLS = new Set(['read', 'write', 'edit', 'bash', 'powershell', 'grep', 'find', 'ls'])
+const HOST_SEARCH_TOOLS = new Set(['grep', 'find', 'ls'])
+
+/** 穿透软链解析宿主机路径，用于兜底守护未接管的只读检索工具（grep / find / ls） */
+function resolveHostRealPath(absPath: string, depth = 0): string {
+  if (depth > 16) throw new Error(`软链接嵌套过深 (${absPath})`)
+  if (existsSync(absPath)) return realpathSync(absPath)
+  try {
+    const st = lstatSync(absPath)
+    if (st.isSymbolicLink()) {
+      const next = path.resolve(path.dirname(absPath), readlinkSync(absPath))
+      return resolveHostRealPath(next, depth + 1)
+    }
+  } catch {
+    // 继续向上回溯
+  }
+  const parent = path.dirname(absPath)
+  if (parent === absPath) return absPath
+  const realParent = resolveHostRealPath(parent, depth)
+  return path.join(realParent, path.basename(absPath))
+}
+
+function isHostPathInsideWorkspace(
+  workspaceDir: string,
+  rawInputPath?: string,
+): { ok: true } | { ok: false; reason: string } {
+  const realWorkspace = realpathSync(path.resolve(workspaceDir))
+  const trimmed = (rawInputPath ?? '.').trim().replace(/^@/, '') || '.'
+  const absTarget = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(realWorkspace, trimmed)
+  const realTarget = resolveHostRealPath(absTarget)
+  const rel = path.relative(realWorkspace, realTarget)
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    return { ok: true }
+  }
+  return {
+    ok: false,
+    reason: `安全拦截：路径越出沙箱工作区 (${trimmed} -> ${realTarget})`,
+  }
 }
 
 function getRelativeSubdir(workspaceHostPath: string, targetCwd: string): string | null {
@@ -210,6 +252,8 @@ export default function (pi: ExtensionAPI) {
 
   let client: SandboxClient | undefined
   let starting: Promise<SandboxClient> | undefined
+  // 代际编号：防止 session_shutdown / /sandbox-off 后，晚到的 starting Promise 写回僵尸连接
+  let generation = 0
 
   function applyGlobalConfig(cwd: string): void {
     localCwd = cwd
@@ -288,9 +332,15 @@ export default function (pi: ExtensionAPI) {
     }
     if (client) return client
     if (!starting) {
+      const myGen = generation
       ctx?.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('muted', '🛡 nano-sandbox: starting...'))
       starting = createSandboxClient(currentOptions)
-        .then((created) => {
+        .then(async (created) => {
+          // 代际检查：如果在启动途中发生了 session_shutdown 或 /sandbox-off，立即回收新连接绝不写回
+          if (myGen !== generation || state !== 'active') {
+            await created.close()
+            throw new Error('沙箱启动已被取消（会话已关闭或暂停）')
+          }
           client = created
           state = 'active'
           lastFailureReason = ''
@@ -298,13 +348,17 @@ export default function (pi: ExtensionAPI) {
           return created
         })
         .catch((err) => {
-          state = 'failed'
-          lastFailureReason = (err as Error).message || String(err)
-          refreshStatus(ctx)
+          if (myGen === generation && state === 'active') {
+            state = 'failed'
+            lastFailureReason = (err as Error).message || String(err)
+            refreshStatus(ctx)
+          }
           throw err
         })
         .finally(() => {
-          starting = undefined
+          if (myGen === generation) {
+            starting = undefined
+          }
         })
     }
     return starting
@@ -369,6 +423,7 @@ export default function (pi: ExtensionAPI) {
   })
 
   pi.on('session_shutdown', async (_event, ctx) => {
+    generation++
     const active = client
     client = undefined
     starting = undefined
@@ -376,6 +431,46 @@ export default function (pi: ExtensionAPI) {
     if (active) {
       await active.close()
     }
+  })
+
+  // ==========================================
+  // 统一 tool_call 安全兜底：封堵未接管的内置工具（powershell / grep / find / ls）绕过口
+  // ==========================================
+  pi.on('tool_call', async (event, ctx) => {
+    if (state === 'paused') return undefined
+
+    if (state === 'failed') {
+      if (GUARDED_BUILTIN_TOOLS.has(event.toolName)) {
+        return { block: true, reason: buildFailClosedError().message }
+      }
+      return undefined
+    }
+
+    // 激活态下直接禁用宿主机 PowerShell，引导统一走受沙箱隔离的 bash
+    if (event.toolName === 'powershell') {
+      return {
+        block: true,
+        reason: '安全拦截 [powershell]：nano-sandbox 已禁用宿主机 PowerShell，请改用受沙箱隔离的 bash 工具。',
+      }
+    }
+
+    // 对 grep / find / ls 做工作区路径守卫（穿透软链）；Overlay 模式下引导改走 bash 以看到透明纸视图
+    if (HOST_SEARCH_TOOLS.has(event.toolName)) {
+      if (currentOptions.overlay) {
+        return {
+          block: true,
+          reason: `安全提示 [${event.toolName}]：OverlayFS 透明纸模式下请改用沙箱 bash 执行检索，以免直接扫宿主机漏看透明纸变更。`,
+        }
+      }
+      const inputObj = (event.input ?? {}) as Record<string, unknown>
+      const rawPath = typeof inputObj.path === 'string' ? inputObj.path : '.'
+      const check = isHostPathInsideWorkspace(ctx.cwd || localCwd, rawPath)
+      if (!check.ok) {
+        return { block: true, reason: `${check.reason} (tool=${event.toolName})` }
+      }
+    }
+
+    return undefined
   })
 
   // ==========================================
@@ -507,7 +602,7 @@ export default function (pi: ExtensionAPI) {
     const lines = [
       '',
       '## nano-sandbox Runtime Environment',
-      `- The \`bash\` tool executes inside an isolated Linux sandbox (${active.info.backend} + ${active.info.quotaBackend}${p.seccomp ? ' + seccomp' : ''}).`,
+      `- The \`bash\` tool executes inside an isolated Linux sandbox (${active.info.backend} + ${active.info.quotaBackend}${active.info.seccompApplied ? ' + seccomp' : ''}).`,
       `- Inside \`bash\`, the workspace is mounted at \`/workspace\` (POSIX/Linux shell). Always use POSIX commands and relative paths rather than Windows drive paths.`,
       `- File tools (\`read\`, \`write\`, \`edit\`) share the same sandbox policy: access is strictly confined to the workspace directory.`,
       `- Mode: ${p.readOnly ? 'READ-ONLY (writes blocked)' : p.overlay ? 'OVERLAY Copy-on-Write (changes staged in isolated upper layer)' : 'READ-WRITE workspace'}${p.protectGit ? '; `.git` is read-only protected' : '; `.git` is writable'}.`,
@@ -541,8 +636,8 @@ export default function (pi: ExtensionAPI) {
       const p = info.policy
       const lines = [
         `传输方式 : ${info.transport === 'wsl' ? 'Windows → WSL 2 (长驻 JSON-RPC)' : 'Linux 本地直连'}`,
-        `隔离后端 : ${info.backend} (Seccomp: ${p.seccomp ? 'ON' : 'OFF'})`,
-        `硬件配额 : ${info.quotaBackend} (${p.maxCpuCores} 核 / ${Math.round(p.memoryLimitBytes / 1024 / 1024)}MB / ${p.maxProcesses} 进程)`,
+        `隔离后端 : ${info.backend} (Seccomp: ${info.seccompApplied ? 'APPLIED' : 'OFF'} / requested=${info.seccompRequested})`,
+        `硬件配额 : ${info.quotaBackend} (${p.maxCpuCores} 核 / ${Math.round(p.memoryLimitBytes / 1024 / 1024)}MB / ${p.maxProcesses} 进程 / 单文件读上限 ${Math.round(p.maxReadFileBytes / 1024 / 1024)}MB)`,
         `工作目录 : ${p.workspaceDir}`,
         `写入模式 : ${p.readOnly ? '只读 (readOnly)' : p.overlay ? 'OverlayFS 透明纸 (CoW)' : '直写工作区 (RW)'}`,
         `.git 保护: ${p.protectGit ? '已锁只读 🔒 (/sandbox-git 可切换)' : '已解锁可写 🔓 (/sandbox-git 可重锁)'}`,
@@ -575,10 +670,12 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify('已取消，沙箱状态保持不变。', 'info')
         return
       }
+      generation++
       state = 'paused'
       lastFailureReason = ''
       const active = client
       client = undefined
+      starting = undefined
       if (active) await active.close()
       refreshStatus(ctx)
       ctx.ui.notify('nano-sandbox 已暂停（宿主机直跑模式）。需要恢复时请输入 /sandbox-on。', 'warning')
@@ -592,7 +689,9 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify('nano-sandbox 正在运行保护中。', 'info')
         return
       }
-      // 准备重新初始化：先清除旧状态，若后续失败将严格进入 'failed' (Fail-Closed)，绝不退回 'paused'！
+      // 准备重新初始化：递增代际并清除旧状态，若后续失败将严格进入 'failed' (Fail-Closed)，绝不退回 'paused'！
+      generation++
+      starting = undefined
       state = 'active'
       lastFailureReason = ''
       applyGlobalConfig(ctx.cwd)

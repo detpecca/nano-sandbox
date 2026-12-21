@@ -9,6 +9,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -30,7 +31,7 @@ export interface OverlayWorkspace {
   commit(): OverlayDiff
   dispose(): void
   readOverlayFile(relPath: string): string
-  readOverlayBuffer(relPath: string): Buffer
+  readOverlayBuffer(relPath: string, maxBytes?: number): Buffer
   accessOverlay(relPath: string): void
   mkdirOverlay(relPath: string): void
   writeOverlayFile(relPath: string, content: string): void
@@ -214,7 +215,7 @@ export function createOverlayWorkspace(lowerDir: string): OverlayWorkspace {
     forceRemoveDir(rootDir)
   }
 
-  function readOverlayBuffer(relPath: string): Buffer {
+  function readOverlayBuffer(relPath: string, maxBytes?: number): Buffer {
     ensureActive()
     if (isDeletedInUpper(relPath)) {
       const err = new Error(`ENOENT: 文件已在 OverlayFS 沙箱中被删除 (${relPath})`) as NodeJS.ErrnoException
@@ -222,10 +223,18 @@ export function createOverlayWorkspace(lowerDir: string): OverlayWorkspace {
       throw err
     }
     const uPath = join(upperDir, relPath)
-    if (existsSync(uPath)) {
-      return readFileSync(uPath)
+    const target = existsSync(uPath) ? uPath : join(lowerDir, relPath)
+    if (maxBytes !== undefined) {
+      const size = statSync(target).size
+      if (size > maxBytes) {
+        const err = new Error(
+          `安全拦截 [read]：文件大小 (${size} bytes) 超过上限 maxReadFileBytes (${maxBytes} bytes)，拒绝整文件读入内存 (${relPath})`,
+        ) as NodeJS.ErrnoException
+        err.code = 'EFBIG'
+        throw err
+      }
     }
-    return readFileSync(join(lowerDir, relPath))
+    return readFileSync(target)
   }
 
   function readOverlayFile(relPath: string): string {
