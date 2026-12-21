@@ -356,11 +356,12 @@ async function createWslRpcClient(
   }
 }
 
-/** 构造本地 Linux 零延迟客户端（运行在 Linux / WSL 原生环境时使用，事务化重配置） */
+/** 构造本地 Linux 零延迟客户端（运行在 Linux / WSL 原生环境时使用，事务化重配置 + 优雅停机） */
 async function createLocalClient(initialOptions: SandboxOptions): Promise<SandboxClient> {
   const { createSandbox } = await import('./sandbox.ts')
   let sb = createSandbox(initialOptions)
-  let activeExecCount = 0
+  const activeAborts = new Set<AbortController>()
+  const activeTasks = new Set<Promise<void>>()
   let closed = false
 
   const makeInfo = (): SandboxInfo => ({
@@ -393,8 +394,8 @@ async function createLocalClient(initialOptions: SandboxOptions): Promise<Sandbo
 
     async reconfigure(options: SandboxOptions) {
       if (closed) throw new Error('沙箱已关闭')
-      if (activeExecCount > 0) {
-        throw new Error(`当前有 ${activeExecCount} 个命令正在执行，请先等待完成或中止后再重配置沙箱`)
+      if (activeAborts.size > 0) {
+        throw new Error(`当前有 ${activeAborts.size} 个命令正在执行，请先等待完成或中止后再重配置沙箱`)
       }
       // 事务化创建：新实例创建并过探针后，再切换引用并销毁旧实例
       const next = createSandbox(options)
@@ -407,11 +408,35 @@ async function createLocalClient(initialOptions: SandboxOptions): Promise<Sandbo
 
     async exec(command: string, args: string[] = [], execOptions: ExecOptions = {}) {
       if (closed) throw new Error('沙箱已关闭')
-      activeExecCount++
+      const internalAc = new AbortController()
+      const externalSignal = execOptions.signal
+      const onExternalAbort = () => internalAc.abort()
+
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          internalAc.abort()
+        } else {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+        }
+      }
+
+      activeAborts.add(internalAc)
+      let taskResolve!: () => void
+      const taskDone = new Promise<void>((r) => {
+        taskResolve = r
+      })
+      activeTasks.add(taskDone)
+
       try {
-        return await sb.exec(command, args, execOptions)
+        return await sb.exec(command, args, {
+          ...execOptions,
+          signal: internalAc.signal,
+        })
       } finally {
-        activeExecCount--
+        externalSignal?.removeEventListener('abort', onExternalAbort)
+        activeAborts.delete(internalAc)
+        activeTasks.delete(taskDone)
+        taskResolve()
       }
     },
 
@@ -436,17 +461,28 @@ async function createLocalClient(initialOptions: SandboxOptions): Promise<Sandbo
     },
 
     async rollback() {
-      if (activeExecCount > 0) throw new Error('命令正在执行中，禁止并发 rollback')
+      if (activeAborts.size > 0) throw new Error('命令正在执行中，禁止并发 rollback')
       sb.rollback()
     },
 
     async commit() {
-      if (activeExecCount > 0) throw new Error('命令正在执行中，禁止并发 commit')
+      if (activeAborts.size > 0) throw new Error('命令正在执行中，禁止并发 commit')
       return sb.commit()
     },
 
     async close() {
+      if (closed) return
       closed = true
+      // 主动中止全部正在运行的命令，并等待进程组清理结束后再 dispose
+      for (const ac of activeAborts) {
+        ac.abort()
+      }
+      if (activeTasks.size > 0) {
+        await Promise.race([
+          Promise.allSettled([...activeTasks]),
+          new Promise((r) => setTimeout(r, 2500)),
+        ])
+      }
       sb.dispose()
     },
   }

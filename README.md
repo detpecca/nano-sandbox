@@ -62,7 +62,7 @@
   - 具备 RPC 事务化重配置、活跃任务并发锁、优雅停机清理、代际锁（`generation`）、单文件读上限（`maxReadFileBytes` 默认 16MB）、32MB 单帧限制、`drain` 背压与流式总量熔断；
   - 底部状态栏实时显示护甲状态，内置 11 个斜杠命令控制面板（含 `/sandbox-off` 暂停、`/sandbox-net` 实时网络白名单、`/sandbox-git` 解锁、`/sandbox-init-config` 配置模板与 Overlay 防呆确认）；
   - 自动读取受信任的用户全局配置 `~/.pi/agent/nano-sandbox.json`（严格禁止自动加载不可信项目仓库内配置，防止恶意仓库伪造 `gateways` 窃取宿主机环境变量或关闭安全原语；支持 `${env:VAR_NAME}` 安全引用宿主机环境变量，真密钥不落盘、不进沙箱），并自动只读挂载外部 Node 工具链到 `/opt/node`；
-  - 扩展层采用严格 3 态安全状态机（`active` / `paused` / `failed`）：启动或 `/sandbox-on` 恢复失败时进入 `failed` 状态并阻断所有工具与 `!命令`（真正 Fail-Closed），仅在用户显式确认 `/sandbox-off` 时才允许退回宿主机运行。
+  - 扩展层采用严格 3 态安全状态机（`active` / `paused` / `failed`）：启动或 `/sandbox-on` 恢复失败时进入 `failed` 状态并阻断所有内置工具与 `!命令`（真正 Fail-Closed；并明确提示 MCP / 第三方扩展工具不在保护范围内），仅在用户显式确认 `/sandbox-off` 时才允许退回宿主机运行。
 - **沙箱故障识别与进程防崩溃**：
   - `ExecResult.status` 明确区分 `ok` / `command_failed` / `timeout` / `sandbox_failed`，通过 `RunnerFailureRule` 精准区分 `bwrap:` / `[landlock-runner]` 自身启动故障与业务命令报错（`bwrap: execvp` 找不到业务命令不会误判为沙箱故障）。
   - 完整监听 `child.on('error')` 并加防重入回收锁，确保 `spawn ENOENT/EACCES` 时优雅返回结果并释放定时器与临时目录，绝不崩掉主进程。
@@ -157,7 +157,7 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 pi install git:github.com/detpecca/nano-sandbox
 
 # 锁定稳定版本安装
-pi install git:github.com/detpecca/nano-sandbox@v1.4.0
+pi install git:github.com/detpecca/nano-sandbox@v1.4.1
 
 # 或者仅临时试用一次（不写入配置）
 pi -e git:github.com/detpecca/nano-sandbox
@@ -261,7 +261,8 @@ try {
 
 ## 演进记录
 
-- **v1.4.0**（当前）：全面稳健性与对抗加固——① Seccomp 非 x86_64 严格 Fail-Closed 并区分 `seccompRequested`/`seccompApplied`；② 通过 `tool_call` 封堵未接管的 `powershell` 与越界 `grep`/`find`/`ls`；③ RPC 生命周期锁、事务化重配置、优雅停机与代际锁；④ 大文件读取上限（`maxReadFileBytes`）、单帧上限、`drain` 背压与流式总量熔断；⑤ 新增 `security.test.ts` 对抗测试套件、正式 MIT `LICENSE` 与安全边界说明。
+- **v1.4.1**（当前）：修复 Linux 本地直连模式 `createLocalClient().close()` 未主动中止活跃命令的问题，强化关闭时效断言（Windows RPC 与 Linux 直连双路径验证），并将 `failed` 态阻断文案精确对齐为“所有内置工具与 `!命令` 已阻断（MCP/第三方扩展不在保护范围内）”。
+- **v1.4.0**：全面稳健性与对抗加固——① Seccomp 非 x86_64 严格 Fail-Closed 并区分 `seccompRequested`/`seccompApplied`；② 通过 `tool_call` 封堵未接管的 `powershell` 与越界 `grep`/`find`/`ls`；③ RPC 生命周期锁、事务化重配置、优雅停机与代际锁；④ 大文件读取上限（`maxReadFileBytes`）、单帧上限、`drain` 背压与流式总量熔断；⑤ 新增 `security.test.ts` 对抗测试套件、正式 MIT `LICENSE` 与安全边界说明。
 - **v1.3.2**：安全加固（感谢安全审计反馈）——① 彻底移除不可信项目级 `<project>/.pi/nano-sandbox.json` 自动加载，仅信任用户全局配置，杜绝恶意仓库配置投毒外泄宿主机凭据；② 将扩展开关升级为严格 3 态安全状态机（`active` / `paused` / `failed`），修复启动或 `/sandbox-on` 失败时退回宿主机裸奔的 Fail-Open 漏洞。
 - **v1.3.1**：将查看沙箱状态的斜杠命令从 `/sandbox` 重命名为更直观的 `/sandbox-status`。
 - **v1.3**：新增 `/sandbox-off` & `/sandbox-on` 一键暂停/恢复、`/sandbox-net` 动态白名单与 `dev`/`github`/`python`/`npm` 预设、`/sandbox-git` 保护开关、配置文件系统（`config.ts` + `/sandbox-init-config` + `${env:VAR}` 零明文凭据引用）以及外部 Node 运行时自动只读挂载（`/opt/node`）。

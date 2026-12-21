@@ -283,7 +283,7 @@ export default function (pi: ExtensionAPI) {
 
   function buildFailClosedError(): Error {
     return new Error(
-      `Fail-Closed 阻断：nano-sandbox 启动或恢复失败 (${lastFailureReason || 'unknown error'})，已阻止工具回退到宿主机运行。请排查后执行 /sandbox-on 重试，或明确确认风险后手动执行 /sandbox-off。`,
+      `Fail-Closed 阻断：nano-sandbox 启动或恢复失败 (${lastFailureReason || 'unknown error'})，已阻止所有内置工具与 !命令回退到宿主机运行（注：MCP 与其他第三方扩展工具不在保护范围内）。请排查后执行 /sandbox-on 重试，或明确确认风险后手动执行 /sandbox-off。`,
     )
   }
 
@@ -315,7 +315,7 @@ export default function (pi: ExtensionAPI) {
       return
     }
     if (state === 'failed') {
-      ctx.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('error', '🛑 nano-sandbox [FAILED - tools blocked]'))
+      ctx.ui.setStatus('nano-sandbox', ctx.ui.theme.fg('error', '🛑 nano-sandbox [FAILED - built-ins blocked]'))
       return
     }
     if (!client) {
@@ -416,7 +416,7 @@ export default function (pi: ExtensionAPI) {
       )
     } catch (err) {
       ctx.ui.notify(
-        `nano-sandbox 启动失败，已进入 Fail-Closed 阻断状态（所有工具已锁死，绝不回退宿主机）: ${(err as Error).message}`,
+        `nano-sandbox 启动失败，已进入 Fail-Closed 阻断状态（所有内置工具与 !命令已阻止，MCP/第三方工具不在保护范围内）: ${(err as Error).message}`,
         'error',
       )
     }
@@ -577,7 +577,7 @@ export default function (pi: ExtensionAPI) {
     }
     if (state === 'failed') {
       return {
-        systemPrompt: `${event.systemPrompt}\n\n## nano-sandbox Runtime Environment\n- FAIL-CLOSED: Sandbox initialization failed (${lastFailureReason}). All tools are blocked until the user fixes the environment and runs /sandbox-on (or explicitly runs /sandbox-off).`,
+        systemPrompt: `${event.systemPrompt}\n\n## nano-sandbox Runtime Environment\n- FAIL-CLOSED: Sandbox initialization failed (${lastFailureReason}). All built-in tools (bash/read/write/edit/powershell/grep/find/ls) and ! commands are blocked (note: MCP and third-party extension tools are outside nano-sandbox scope) until the user fixes the environment and runs /sandbox-on (or explicitly runs /sandbox-off).`,
       }
     }
     const active = await ensureClient(ctx)
@@ -626,7 +626,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (state === 'failed') {
         ctx.ui.notify(
-          `nano-sandbox 当前处于【Fail-Closed 阻断 (FAILED)】状态！\n失败原因 : ${lastFailureReason}\n所有工具已被锁死（绝不退回宿主机裸奔）。请排查环境后执行 /sandbox-on 重试，或确认风险后手动执行 /sandbox-off。`,
+          `nano-sandbox 当前处于【Fail-Closed 阻断 (FAILED)】状态！\n失败原因 : ${lastFailureReason}\n所有内置工具与 !命令已阻止（注：MCP 与其他第三方扩展工具不在保护范围内）。请排查环境后执行 /sandbox-on 重试，或确认风险后手动执行 /sandbox-off。`,
           'error',
         )
         return
@@ -703,12 +703,12 @@ export default function (pi: ExtensionAPI) {
           'info',
         )
       } catch (err) {
-        // 关键安全修复：失败时严格保持 state='failed'，阻断所有工具，绝不静默 Fail-Open！
+        // 关键安全修复：失败时严格保持 state='failed'，阻断所有内置工具与 !命令，绝不静默 Fail-Open！
         state = 'failed'
         lastFailureReason = (err as Error).message || String(err)
         refreshStatus(ctx)
         ctx.ui.notify(
-          `重新开启失败，已进入 Fail-Closed 阻断状态（所有工具已锁死，不会回退宿主机）: ${lastFailureReason}`,
+          `重新开启失败，已进入 Fail-Closed 阻断状态（所有内置工具与 !命令已阻止，MCP/第三方工具不在保护范围内）: ${lastFailureReason}`,
           'error',
         )
       }

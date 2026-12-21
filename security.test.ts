@@ -193,11 +193,22 @@ describe('4. RPC 并发锁 + 事务化重配置 + Esc 中断/关闭无残留进�
       assert.equal(stillAlive.status, 'ok')
       assert.equal(stillAlive.stdout, 'still-healthy')
 
-      // 4) 再次启动长命令并直接 close() -> 优雅 abort 并等待清理，不能遗留 sleep 进程
+      // 4) 再次启动长命令（15s 超时）并立刻 close() -> 必须由 close() 主动快速中止（远小于 15s），不能等到超时！
       const runningBeforeClose = client.exec('sh', ['-c', `sleep ${uniqueSleepSec}`])
       await new Promise((r) => setTimeout(r, 250))
+      const closeStart = Date.now()
       await client.close()
-      await runningBeforeClose.catch(() => {})
+      const closeResult = await runningBeforeClose.catch((err) => ({ rejected: true, err }))
+      const closeElapsedMs = Date.now() - closeStart
+
+      // 关键断言：如果是靠 15 秒超时自然结束，耗时将 >= 14000ms；主动中止必须在 4 秒内完成！
+      assert.ok(
+        closeElapsedMs < 4000,
+        `close() 必须主动中止长命令而不是等 15s 超时，实际耗时=${closeElapsedMs}ms`,
+      )
+      if ('aborted' in closeResult) {
+        assert.equal(closeResult.aborted, true)
+      }
 
       // 验证 Linux/WSL 进程表中没有任何残留的 `sleep 97`
       const checkCmd =

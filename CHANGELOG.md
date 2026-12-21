@@ -2,6 +2,13 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.4.1] - 2026-12-21
+
+### Fixed
+- **修复本地直连模式 (`createLocalClient`) `close()` 遗留活跃命令的问题**：在 `wsl-client.ts` 的 `createLocalClient()` 中对称实现活跃 `AbortController` 与 `Promise` 追踪，`close()` 时主动中止所有运行中命令、等待进程组清理后再 `dispose()`。
+- **精确对齐 `failed` 态提示与实际阻断边界**：将 `pi-extension.ts` 中 `failed` 态的状态栏、错误消息与系统提示统一修正为“所有内置工具与 !命令已阻断（MCP 与其他第三方扩展工具不在保护范围内）”，避免过度安全预期。
+- **增强 `security.test.ts` 的 `close()` 主动中止时效断言**，并在 Windows（WSL RPC）与 Linux（本地直连）两条路径双跑验收通过。
+
 ## [1.4.0] - 2026-12-21
 
 ### Security
