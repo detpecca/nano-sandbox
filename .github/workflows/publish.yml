@@ -1,0 +1,53 @@
+name: Publish to npm (Trusted Publishing)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          node -v
+          npm -v
+
+      - name: Verify package.json version matches git tag
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          echo "PKG_VERSION=$PKG_VERSION" >> "$GITHUB_ENV"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            EXPECTED_TAG="v${PKG_VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "Error: git tag (${GITHUB_REF_NAME}) does not match package.json version (${EXPECTED_TAG})" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Inspect package tarball
+        run: npm pack --dry-run
+
+      - name: Publish to npm with OIDC Trusted Publishing & Provenance
+        run: |
+          if npm view "@detpecca/nano-sandbox@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "@detpecca/nano-sandbox@${PKG_VERSION} is already published on npm. Skipping."
+            exit 0
+          fi
+          npm publish --access public --provenance

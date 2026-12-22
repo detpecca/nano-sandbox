@@ -122,6 +122,7 @@ nano-sandbox/
 ├── LICENSE            # MIT 开源许可证
 ├── security.test.ts   # 零依赖自动化对抗与安全回归测试套件（node:test）
 ├── demo.ts            # 全套越狱与安全一致性验证实验（11 大安全实验）
+├── .github/workflows/publish.yml # GitHub Actions OIDC Trusted Publishing 自动发版流水线
 ├── .gitignore
 └── README.md
 ```
