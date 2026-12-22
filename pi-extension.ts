@@ -100,7 +100,8 @@ function isHostPathInsideWorkspace(
   rawInputPath?: string,
 ): { ok: true } | { ok: false; reason: string } {
   const realWorkspace = realpathSync(path.resolve(workspaceDir))
-  const trimmed = (rawInputPath ?? '.').trim().replace(/^@/, '') || '.'
+  // Pi 1.11.0+ 不再剥离路径开头的 `@`（如 `@types/global.d.ts`），沙箱路径校验必须与工具实际路径严格一致
+  const trimmed = (rawInputPath ?? '.').trim() || '.'
   const absTarget = path.isAbsolute(trimmed)
     ? path.resolve(trimmed)
     : path.resolve(realWorkspace, trimmed)
@@ -481,13 +482,9 @@ export default function (pi: ExtensionAPI) {
   const baseEdit = createEditToolDefinition(localCwd)
   const baseBash = createBashToolDefinition(localCwd)
 
+  // 展开 ...baseTool 以自动透传 Pi 1.11.0+ 的 prepareArguments / renderShell / outputSchema / constrainedSampling 等新字段
   pi.registerTool({
-    name: baseRead.name,
-    label: baseRead.label,
-    description: baseRead.description,
-    promptSnippet: baseRead.promptSnippet,
-    promptGuidelines: baseRead.promptGuidelines,
-    parameters: baseRead.parameters,
+    ...baseRead,
     async execute(id, params, signal, onUpdate, ctx) {
       if (state === 'paused') {
         return createReadToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
@@ -500,12 +497,7 @@ export default function (pi: ExtensionAPI) {
   })
 
   pi.registerTool({
-    name: baseWrite.name,
-    label: baseWrite.label,
-    description: baseWrite.description,
-    promptSnippet: baseWrite.promptSnippet,
-    promptGuidelines: baseWrite.promptGuidelines,
-    parameters: baseWrite.parameters,
+    ...baseWrite,
     async execute(id, params, signal, onUpdate, ctx) {
       if (state === 'paused') {
         return createWriteToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
@@ -518,12 +510,7 @@ export default function (pi: ExtensionAPI) {
   })
 
   pi.registerTool({
-    name: baseEdit.name,
-    label: baseEdit.label,
-    description: baseEdit.description,
-    promptSnippet: baseEdit.promptSnippet,
-    promptGuidelines: baseEdit.promptGuidelines,
-    parameters: baseEdit.parameters,
+    ...baseEdit,
     async execute(id, params, signal, onUpdate, ctx) {
       if (state === 'paused') {
         return createEditToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)
@@ -536,12 +523,7 @@ export default function (pi: ExtensionAPI) {
   })
 
   pi.registerTool({
-    name: baseBash.name,
-    label: baseBash.label,
-    description: baseBash.description,
-    promptSnippet: baseBash.promptSnippet,
-    promptGuidelines: baseBash.promptGuidelines,
-    parameters: baseBash.parameters,
+    ...baseBash,
     async execute(id, params, signal, onUpdate, ctx) {
       if (state === 'paused') {
         return createBashToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx)

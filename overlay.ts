@@ -1,5 +1,7 @@
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -249,12 +251,15 @@ export function createOverlayWorkspace(lowerDir: string): OverlayWorkspace {
       throw err
     }
     const uPath = join(upperDir, relPath)
-    if (existsSync(uPath) || existsSync(join(lowerDir, relPath))) {
+    try {
+      accessSync(uPath, fsConstants.R_OK)
       return
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException
+      // 保留 ENOTDIR / EACCES 等非 ENOENT 错误，仅在 upper 不存在时继续回落查 lower
+      if (e.code !== 'ENOENT') throw e
     }
-    const err = new Error(`ENOENT: 文件不存在 (${relPath})`) as NodeJS.ErrnoException
-    err.code = 'ENOENT'
-    throw err
+    accessSync(join(lowerDir, relPath), fsConstants.R_OK)
   }
 
   function mkdirOverlay(relPath: string): void {

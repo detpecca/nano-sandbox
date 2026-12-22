@@ -270,7 +270,16 @@ describe('5. Pi Extension 完整对抗测试（Fail-Closed + 未接管工具拦�
         assert.equal(allowed, undefined, `${toolName} 工作区内路径应放行`)
       }
 
-      // 3) 强制 /sandbox-on 失败 -> 进入 failed 状态，所有工具必须 Fail-Closed 阻断
+      // 3) Pi 1.11.0 兼容性：保留 @ 前缀路径校验、透传 edit 的 prepareArguments / renderShell 字段
+      mkdirSync(join(workDir, '@types'), { recursive: true })
+      writeFileSync(join(workDir, '@types', 'global.d.ts'), 'export {};\n')
+      const atAllowed = await callToolCallHook('ls', { path: '@types' })
+      assert.equal(atAllowed, undefined, '@types 目录路径应原样放行')
+      const editDef = ext.tools.get('edit').definition
+      assert.equal(typeof editDef.prepareArguments, 'function', 'edit 工具应透传 Pi 1.11.0 的 prepareArguments')
+      assert.equal(editDef.renderShell, 'self', 'edit 工具应透传 Pi 1.11.0 的 renderShell')
+
+      // 4) 强制 /sandbox-on 失败 -> 进入 failed 状态，所有内置工具必须 Fail-Closed 阻断
       await ext.commands.get('sandbox-off').handler('', mockCtx)
       const oldDistro = process.env.NANO_SANDBOX_WSL_DISTRO
       process.env.NANO_SANDBOX_WSL_DISTRO = 'DefinitelyNonExistentDistro999'
@@ -289,6 +298,52 @@ describe('5. Pi Extension 完整对抗测试（Fail-Closed + 未接管工具拦�
       }
     } finally {
       for (const h of ext.handlers.get('session_shutdown') ?? []) await h({}, mockCtx)
+      rmSync(workDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('6. Pi 1.11.0 access() 错误码语义（ENOENT vs ENOTDIR，普通 + Overlay 双模式）', () => {
+  it('不存在路径必须以 ENOENT reject，普通文件当作目录必须以 ENOTDIR reject', async () => {
+    const workDir = resetTestDir('pi-111-access')
+    const existingFile = join(workDir, 'note.txt')
+    writeFileSync(existingFile, 'hello\n')
+
+    // 1) 普通模式 (overlay: false)
+    const directClient = await createSandboxClient({ workspaceDir: workDir, overlay: false })
+    try {
+      await assert.rejects(
+        () => directClient.access(join(workDir, 'does-not-exist.txt'), 'read'),
+        (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+      )
+      await assert.rejects(
+        () => directClient.access(join(workDir, 'note.txt', 'child'), 'read'),
+        (err: NodeJS.ErrnoException) => err.code === 'ENOTDIR',
+      )
+    } finally {
+      await directClient.close()
+    }
+
+    // 2) Overlay 模式 (overlay: true)
+    const overlayClient = await createSandboxClient({ workspaceDir: workDir, overlay: true })
+    try {
+      await assert.rejects(
+        () => overlayClient.access(join(workDir, 'does-not-exist.txt'), 'read'),
+        (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+      )
+      await assert.rejects(
+        () => overlayClient.access(join(workDir, 'note.txt', 'child'), 'read'),
+        (err: NodeJS.ErrnoException) => err.code === 'ENOTDIR',
+      )
+      // Overlay 内删除文件（whiteout 墓碑）后访问也必须以 ENOENT reject
+      const delRes = await overlayClient.exec('rm', ['note.txt'])
+      assert.equal(delRes.status, 'ok')
+      await assert.rejects(
+        () => overlayClient.access(join(workDir, 'note.txt'), 'read'),
+        (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+      )
+    } finally {
+      await overlayClient.close()
       rmSync(workDir, { recursive: true, force: true })
     }
   })

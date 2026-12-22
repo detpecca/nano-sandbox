@@ -2,6 +2,18 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.4.2] - 2026-12-21
+
+### Fixed
+- **完整适配 Pi 1.11.0 路径与工具定义规范**：
+  - `overlay.ts` 的 `accessOverlay()` 改用原生 `accessSync()`，严格区分 `ENOENT`（路径不存在 / whiteout 删除）与 `ENOTDIR` / `EACCES`（将普通文件当作目录或无权限），完全满足 Pi 1.11.0 `read`/`edit` 候选拼写回退要求；
+  - `pi-extension.ts` 移除 `grep`/`find`/`ls` 路径守卫中已废弃的前导 `@` 剥离逻辑（保留 `@types/...` 等合法路径与 Pi 1.11.0 严格一致）；
+  - `pi.registerTool()` 改为展开透传内置基类定义（`...baseRead/Write/Edit/Bash`），自动继承 Pi 1.11.0 的 `prepareArguments`、`renderShell`、`outputSchema`、`constrainedSampling` 等新特性。
+- `security.test.ts` 新增 Pi 1.11.0 兼容性回归测试（覆盖普通与 Overlay 双模式 `ENOENT`/`ENOTDIR`、`@types` 路径与 `edit` 字段透传）。
+
+### Docs
+- `README.md` 将首选安装方式升级为 `pi install npm:@detpecca/nano-sandbox`，并规范 `package.json` 的 `repository.url`。
+
 ## [1.4.1] - 2026-12-21
 
 ### Fixed

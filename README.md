@@ -151,20 +151,24 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 
 ### 作为 Pi Coding Agent 扩展使用（Windows 与 Linux 通吃！）
 
-**方式 1：一键从 GitHub 安装（推荐）**
+**方式 1：一键从 npm 安装（推荐）**
 ```bash
 # 永久安装（自动写入 ~/.pi/agent/settings.json）
-pi install git:github.com/detpecca/nano-sandbox
+pi install npm:@detpecca/nano-sandbox
 
 # 锁定稳定版本安装
-pi install git:github.com/detpecca/nano-sandbox@v1.4.1
+pi install npm:@detpecca/nano-sandbox@1.4.2
 
 # 或者仅临时试用一次（不写入配置）
-pi -e git:github.com/detpecca/nano-sandbox
+pi -e npm:@detpecca/nano-sandbox
 ```
 
-**方式 2：本地源码直接加载**
+**方式 2：从 GitHub 仓库或本地源码加载**
 ```bash
+# 从 GitHub 安装
+pi install git:github.com/detpecca/nano-sandbox
+
+# 或本地源码直接加载
 pi -e D:/StopTheWorld/nano-sandbox/pi-extension.ts
 ```
 *(WSL 默认发行版为 `Ubuntu`，可通过环境变量 `NANO_SANDBOX_WSL_DISTRO` 指定；已安装的包可通过 `pi list` / `pi update --extensions` / `pi remove` 统一管理。)*
@@ -261,7 +265,8 @@ try {
 
 ## 演进记录
 
-- **v1.4.1**（当前）：修复 Linux 本地直连模式 `createLocalClient().close()` 未主动中止活跃命令的问题，强化关闭时效断言（Windows RPC 与 Linux 直连双路径验证），并将 `failed` 态阻断文案精确对齐为“所有内置工具与 `!命令` 已阻断（MCP/第三方扩展不在保护范围内）”。
+- **v1.4.2**（当前）：完整适配 Pi 1.11.0——`overlay.ts` 的 `accessOverlay()` 改用 `accessSync()` 精确区分 `ENOENT` 与 `ENOTDIR`/`EACCES`；`pi-extension.ts` 保留 `@` 前缀路径原样校验并展开透传内置工具新字段（`prepareArguments`/`renderShell`/`outputSchema`/`constrainedSampling`）；新增 Pi 1.11.0 兼容性回归测试并将首选安装方式升级为 `pi install npm:@detpecca/nano-sandbox`。
+- **v1.4.1**：修复 Linux 本地直连模式 `createLocalClient().close()` 未主动中止活跃命令的问题，强化关闭时效断言（Windows RPC 与 Linux 直连双路径验证），并将 `failed` 态阻断文案精确对齐为“所有内置工具与 `!命令` 已阻断（MCP/第三方扩展不在保护范围内）”。
 - **v1.4.0**：全面稳健性与对抗加固——① Seccomp 非 x86_64 严格 Fail-Closed 并区分 `seccompRequested`/`seccompApplied`；② 通过 `tool_call` 封堵未接管的 `powershell` 与越界 `grep`/`find`/`ls`；③ RPC 生命周期锁、事务化重配置、优雅停机与代际锁；④ 大文件读取上限（`maxReadFileBytes`）、单帧上限、`drain` 背压与流式总量熔断；⑤ 新增 `security.test.ts` 对抗测试套件、正式 MIT `LICENSE` 与安全边界说明。
 - **v1.3.2**：安全加固（感谢安全审计反馈）——① 彻底移除不可信项目级 `<project>/.pi/nano-sandbox.json` 自动加载，仅信任用户全局配置，杜绝恶意仓库配置投毒外泄宿主机凭据；② 将扩展开关升级为严格 3 态安全状态机（`active` / `paused` / `failed`），修复启动或 `/sandbox-on` 失败时退回宿主机裸奔的 Fail-Open 漏洞。
 - **v1.3.1**：将查看沙箱状态的斜杠命令从 `/sandbox` 重命名为更直观的 `/sandbox-status`。
