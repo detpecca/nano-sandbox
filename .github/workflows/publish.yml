@@ -15,13 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
         run: |
@@ -44,10 +43,10 @@ jobs:
       - name: Inspect package tarball
         run: npm pack --dry-run
 
-      - name: Publish to npm with OIDC Trusted Publishing & Provenance
+      - name: Publish to npm with OIDC Trusted Publishing
         run: |
           if npm view "@detpecca/nano-sandbox@${PKG_VERSION}" version >/dev/null 2>&1; then
             echo "@detpecca/nano-sandbox@${PKG_VERSION} is already published on npm. Skipping."
             exit 0
           fi
-          npm publish --access public --provenance
+          npm publish --access public
