@@ -52,8 +52,8 @@
   - 提供交易式工作区操作：`diff()` 审查所有 `added`/`modified`/`deleted`、`rollback()` 一键撕掉差异层瞬间还原、`commit()` 审核满意后确认落盘、`dispose()` 清理临时层（自动处理 `work/work` `000` 权限目录）；
   - 遵循 **Fail-Closed**：开启 `overlay: true` 时若当前环境不支持 `bwrap` OverlayFS，直接拒绝启动，绝不悄悄退化为直接修改原项目。
 - **Seccomp-BPF 系统调用黑名单过滤（`seccomp: true`，默认开启，零依赖）**：
-  - `seccomp.ts` 纯手工编译 Linux x86_64 原生 cBPF 字节码（首先校验 `AUDIT_ARCH_X86_64` 防 32 位 `int 0x80` 兼容层绕过），同时赋能 `bwrap --seccomp 3` 与 `landlock-exec.py`；
-  - 默认封禁 24 个高危逃逸与跨进程窃密系统调用（`ptrace`、`process_vm_readv/writev`、`bpf`、`io_uring_setup`、`userfaultfd`、`mount`、`unshare`、`setns`、`keyctl`、`open_by_handle_at`、`init_module`、`kexec_load`、`reboot` 等），命中统一返回 `EPERM`，绝不误伤 `sh` / `python` / `node` / `git` / `curl`；
+  - `seccomp.ts` 纯手工编译 Linux x86_64 原生 cBPF 字节码：同时校验 `AUDIT_ARCH_X86_64`（防 32 位 `int 0x80`）与 `nr < 0x40000000`（防 x32 ABI 高位绕过），同时赋能 `bwrap --seccomp 3` 与 `landlock-exec.py`；
+  - 封禁 31 个高危逃逸与新旧挂载系统调用（`ptrace`、`process_vm_readv/writev`、`bpf`、`io_uring_setup`、`userfaultfd`、`mount`、`unshare`、`setns`、`open_tree`/`move_mount`/`fsopen`/`fsconfig`/`fsmount`/`fspick`/`mount_setattr`、`keyctl`、`open_by_handle_at`、`init_module`、`kexec_load`、`reboot` 等）；同时将 `clone3` 返回 `ENOSYS` 引导 glibc 回退至 `clone`，并对 `clone(flags)` 做参数位掩码过滤拦截全部 8 种 `CLONE_NEW*` 命名空间创建（绝不误伤正常线程与 `sh`/`python`/`node`/`git`/`curl`）；
   - **严格架构 Fail-Closed 与如实上报**：非 x86_64 架构请求 `seccomp: true` 时默认直接 Fail-Closed 抛错而非静默跳过；分开上报 `seccompRequested` 与 `seccompApplied` 绝不虚报状态；
   - **Landlock 降级补强**：在无 Network Namespace 的 `Landlock` 模式且 `network: false` 时，自动追加参数级 BPF 规则拦截 `socket(AF_INET)` 与 `socket(AF_INET6)`（放行 `AF_UNIX`），且严禁在无 Seccomp 状态下静默放开网络。
 - **Pi Coding Agent 扩展集成（`pi-extension.ts` + `wsl-client.ts` + `rpc-server.ts`）**：
@@ -158,7 +158,7 @@ wsl -d Ubuntu -- bash -lc "cd /mnt/d/StopTheWorld/nano-sandbox && node demo.ts"
 pi install npm:@detpecca/nano-sandbox
 
 # 锁定稳定版本安装
-pi install npm:@detpecca/nano-sandbox@1.4.2
+pi install npm:@detpecca/nano-sandbox@1.5.0
 
 # 或者仅临时试用一次（不写入配置）
 pi -e npm:@detpecca/nano-sandbox
@@ -266,7 +266,8 @@ try {
 
 ## 演进记录
 
-- **v1.4.2**（当前）：完整适配 Pi 1.11.0——`overlay.ts` 的 `accessOverlay()` 改用 `accessSync()` 精确区分 `ENOENT` 与 `ENOTDIR`/`EACCES`；`pi-extension.ts` 保留 `@` 前缀路径原样校验并展开透传内置工具新字段（`prepareArguments`/`renderShell`/`outputSchema`/`constrainedSampling`）；新增 Pi 1.11.0 兼容性回归测试并将首选安装方式升级为 `pi install npm:@detpecca/nano-sandbox`。
+- **v1.5.0**（当前）：红队深度审计 18 项全面加固——① OverlayFS 虚拟路径逐段软链校验、`commit()` 事务审查（禁跟随 `lowerDir` 软链/禁绕过 `.git`）与 `opaque` 目录扩展属性完整支持；② `detectExternalNodeMount` 收紧绝不挂载 `$HOME`/`~/.local`/`/`；③ 代理 `CONNECT` 异常/端口/错误监听防崩与 128-bit IPv6 SSRF 封堵；④ Seccomp 新增 x32 ABI 拦截、`clone`/`clone3` 命名空间参数过滤与新挂载 API 黑名单；⑤ `O_NONBLOCK | O_NOFOLLOW` 防 FIFO 阻塞、`.git` 软链与大小写绕过拦截、Cgroups unit 整组清理防 `setsid` 挂起、`rlimit --data` 兼容 Node/V8 与动态 CPU 核探测、流式字节上限 RPC 解码器、全局配置解析失败 Fail-Closed 及 10 套件红队对抗回归测试。
+- **v1.4.2**：完整适配 Pi 1.11.0——`overlay.ts` 的 `accessOverlay()` 改用 `accessSync()` 精确区分 `ENOENT` 与 `ENOTDIR`/`EACCES`；`pi-extension.ts` 保留 `@` 前缀路径原样校验并展开透传内置工具新字段（`prepareArguments`/`renderShell`/`outputSchema`/`constrainedSampling`）；新增 Pi 1.11.0 兼容性回归测试并将首选安装方式升级为 `pi install npm:@detpecca/nano-sandbox`。
 - **v1.4.1**：修复 Linux 本地直连模式 `createLocalClient().close()` 未主动中止活跃命令的问题，强化关闭时效断言（Windows RPC 与 Linux 直连双路径验证），并将 `failed` 态阻断文案精确对齐为“所有内置工具与 `!命令` 已阻断（MCP/第三方扩展不在保护范围内）”。
 - **v1.4.0**：全面稳健性与对抗加固——① Seccomp 非 x86_64 严格 Fail-Closed 并区分 `seccompRequested`/`seccompApplied`；② 通过 `tool_call` 封堵未接管的 `powershell` 与越界 `grep`/`find`/`ls`；③ RPC 生命周期锁、事务化重配置、优雅停机与代际锁；④ 大文件读取上限（`maxReadFileBytes`）、单帧上限、`drain` 背压与流式总量熔断；⑤ 新增 `security.test.ts` 对抗测试套件、正式 MIT `LICENSE` 与安全边界说明。
 - **v1.3.2**：安全加固（感谢安全审计反馈）——① 彻底移除不可信项目级 `<project>/.pi/nano-sandbox.json` 自动加载，仅信任用户全局配置，杜绝恶意仓库配置投毒外泄宿主机凭据；② 将扩展开关升级为严格 3 态安全状态机（`active` / `paused` / `failed`），修复启动或 `/sandbox-on` 失败时退回宿主机裸奔的 Fail-Open 漏洞。

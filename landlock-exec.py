@@ -121,7 +121,8 @@ def apply_landlock(ro_paths: list[str], rw_paths: list[str]) -> None:
         is_dir = os.path.isdir(path)
         if writable:
             if is_dir:
-                access = handled_fs
+                # 禁止在可写目录内创建命名管道 FIFO / 字符设备 / 块设备，防止阻塞宿主机文件工具与设备滥用
+                access = handled_fs & ~(FS_MAKE_FIFO | FS_MAKE_CHAR | FS_MAKE_BLOCK)
             else:
                 access = FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE
                 if abi >= 3:

@@ -107,13 +107,24 @@ function isHostPathInsideWorkspace(
     : path.resolve(realWorkspace, trimmed)
   const realTarget = resolveHostRealPath(absTarget)
   const rel = path.relative(realWorkspace, realTarget)
-  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-    return { ok: true }
+  if (rel !== '' && (rel.startsWith('..') || path.isAbsolute(rel))) {
+    return {
+      ok: false,
+      reason: `安全拦截：路径越出沙箱工作区 (${trimmed} -> ${realTarget})`,
+    }
   }
-  return {
-    ok: false,
-    reason: `安全拦截：路径越出沙箱工作区 (${trimmed} -> ${realTarget})`,
+  try {
+    const st = lstatSync(realTarget)
+    if (!st.isFile() && !st.isDirectory()) {
+      return {
+        ok: false,
+        reason: `安全拦截：禁止检索非普通文件/目录（如 FIFO / 设备） (${trimmed})`,
+      }
+    }
+  } catch {
+    // 路径不存在交给工具自身按 ENOENT 处理
   }
+  return { ok: true }
 }
 
 function getRelativeSubdir(workspaceHostPath: string, targetCwd: string): string | null {
@@ -256,14 +267,22 @@ export default function (pi: ExtensionAPI) {
   // 代际编号：防止 session_shutdown / /sandbox-off 后，晚到的 starting Promise 写回僵尸连接
   let generation = 0
 
-  function applyGlobalConfig(cwd: string): void {
+  function applyGlobalConfig(cwd: string, ctx?: ExtensionContext): boolean {
     localCwd = cwd
     try {
       // 安全铁律：只加载用户全局 ~/.pi/agent/nano-sandbox.json，绝不读取项目仓库内配置
       loadedConfig = loadSandboxConfig(agentDir)
     } catch (err) {
       loadedConfig = { options: {}, loadedFiles: [], activeGateways: [], skippedGateways: [] }
-      console.error(`[nano-sandbox] 全局配置文件解析失败，回退默认安全策略: ${(err as Error).message}`)
+      // 严守 Fail-Closed：全局配置语法错误绝不静默回退到可写默认策略（防止误将 readOnly: true 降级为可写！）
+      const msg = `全局配置文件解析失败 (${getDefaultGlobalConfigPath(agentDir)}): ${(err as Error).message}`
+      if (state !== 'paused') {
+        state = 'failed'
+        lastFailureReason = msg
+        refreshStatus(ctx)
+        ctx?.ui.notify(`Fail-Closed 阻断：${msg}。请修复配置后执行 /sandbox-on。`, 'error')
+      }
+      return false
     }
 
     const netOpt = loadedConfig.options.network
@@ -279,6 +298,25 @@ export default function (pi: ExtensionAPI) {
       seccomp: true,
       timeoutMs: 30_000,
       ...loadedConfig.options,
+    }
+    return true
+  }
+
+  /** 事务化热切换配置：只有 active.reconfigure(nextOptions) 成功后才更新 currentOptions，防止失败导致状态撕裂 */
+  async function applyReconfigureTransaction(
+    active: SandboxClient,
+    nextOptions: SandboxOptions,
+    ctx: ExtensionContext,
+    actionLabel: string,
+  ): Promise<boolean> {
+    try {
+      await active.reconfigure(nextOptions)
+      currentOptions = nextOptions
+      refreshStatus(ctx)
+      return true
+    } catch (err) {
+      ctx.ui.notify(`${actionLabel}失败，已保持原有沙箱策略不变: ${(err as Error).message}`, 'error')
+      return false
     }
   }
 
@@ -329,7 +367,9 @@ export default function (pi: ExtensionAPI) {
   async function ensureClient(ctx?: ExtensionContext): Promise<SandboxClient> {
     assertNotFailed()
     if (ctx?.cwd && ctx.cwd !== localCwd && !client) {
-      applyGlobalConfig(ctx.cwd)
+      if (!applyGlobalConfig(ctx.cwd, ctx)) {
+        throw buildFailClosedError()
+      }
     }
     if (client) return client
     if (!starting) {
@@ -403,7 +443,9 @@ export default function (pi: ExtensionAPI) {
 
   // 会话启动时加载用户全局配置并预热沙箱守护进程
   pi.on('session_start', async (_event, ctx) => {
-    applyGlobalConfig(ctx.cwd)
+    if (!applyGlobalConfig(ctx.cwd, ctx)) {
+      return
+    }
     if (state === 'paused') {
       refreshStatus(ctx)
       return
@@ -455,9 +497,10 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // 对 grep / find / ls 做工作区路径守卫（穿透软链）；Overlay 模式下引导改走 bash 以看到透明纸视图
+    // 对 grep / find / ls 做工作区路径守卫（穿透软链 + 拒 FIFO）；Overlay 模式下引导改走 bash 以看到透明纸视图
     if (HOST_SEARCH_TOOLS.has(event.toolName)) {
-      if (currentOptions.overlay) {
+      const overlayActive = client?.info.policy.overlay ?? currentOptions.overlay
+      if (overlayActive) {
         return {
           block: true,
           reason: `安全提示 [${event.toolName}]：OverlayFS 透明纸模式下请改用沙箱 bash 执行检索，以免直接扫宿主机漏看透明纸变更。`,
@@ -465,7 +508,7 @@ export default function (pi: ExtensionAPI) {
       }
       const inputObj = (event.input ?? {}) as Record<string, unknown>
       const rawPath = typeof inputObj.path === 'string' ? inputObj.path : '.'
-      const check = isHostPathInsideWorkspace(ctx.cwd || localCwd, rawPath)
+      const check = isHostPathInsideWorkspace(localCwd, rawPath)
       if (!check.ok) {
         return { block: true, reason: `${check.reason} (tool=${event.toolName})` }
       }
@@ -530,7 +573,7 @@ export default function (pi: ExtensionAPI) {
       }
       const active = await ensureClient(ctx)
       return createBashToolDefinition(ctx.cwd, {
-        operations: createSandboxBashOps(active, ctx.cwd),
+        operations: createSandboxBashOps(active, localCwd),
         exposeSessionEnvironment: false,
       }).execute(id, params, signal, onUpdate, ctx)
     },
@@ -549,7 +592,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     const active = await ensureClient(ctx)
-    return { operations: createSandboxBashOps(active, ctx.cwd) }
+    return { operations: createSandboxBashOps(active, localCwd) }
   })
 
   // 动态向模型注入当前沙箱环境信息
@@ -676,7 +719,9 @@ export default function (pi: ExtensionAPI) {
       starting = undefined
       state = 'active'
       lastFailureReason = ''
-      applyGlobalConfig(ctx.cwd)
+      if (!applyGlobalConfig(ctx.cwd, ctx)) {
+        return
+      }
       try {
         const active = await ensureClient(ctx)
         refreshStatus(ctx)
@@ -707,9 +752,10 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify('已取消切换，Overlay 改动已保留。', 'info')
         return
       }
-      currentOptions = { ...currentOptions, protectGit: nextProtectGit }
-      await active.reconfigure(currentOptions)
-      refreshStatus(ctx)
+      const nextOptions = { ...currentOptions, protectGit: nextProtectGit }
+      if (!(await applyReconfigureTransaction(active, nextOptions, ctx, '切换 .git 保护'))) {
+        return
+      }
       ctx.ui.notify(
         nextProtectGit
           ? '.git 目录已重新锁死为只读 🔒（防误删与篡改历史）。'
@@ -789,9 +835,10 @@ export default function (pi: ExtensionAPI) {
         return
       }
 
-      currentOptions = { ...currentOptions, network: nextNetwork }
-      await active.reconfigure(currentOptions)
-      refreshStatus(ctx)
+      const nextOptions = { ...currentOptions, network: nextNetwork }
+      if (!(await applyReconfigureTransaction(active, nextOptions, ctx, '切换网络策略'))) {
+        return
+      }
 
       if (nextNetwork === false) {
         ctx.ui.notify('沙箱网络已彻底关闭 (offline)。', 'info')
@@ -834,13 +881,14 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify('已取消切换，Overlay 改动已保留。', 'info')
         return
       }
-      currentOptions = {
+      const nextOptions = {
         ...currentOptions,
         readOnly: nextReadOnly,
         overlay: nextReadOnly ? false : currentOptions.overlay,
       }
-      await active.reconfigure(currentOptions)
-      refreshStatus(ctx)
+      if (!(await applyReconfigureTransaction(active, nextOptions, ctx, '切换只读模式'))) {
+        return
+      }
       ctx.ui.notify(
         nextReadOnly ? '已切换为只读模式 (readOnly: ON)，工作区禁止一切写入。' : '已关闭只读模式，恢复可写工作区。',
         'info',
@@ -858,13 +906,14 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify('已取消关闭，Overlay 改动已保留。可先用 /sandbox-diff 查看或 /sandbox-commit 落盘。', 'info')
         return
       }
-      currentOptions = {
+      const nextOptions = {
         ...currentOptions,
         overlay: nextOverlay,
         readOnly: nextOverlay ? false : currentOptions.readOnly,
       }
-      await active.reconfigure(currentOptions)
-      refreshStatus(ctx)
+      if (!(await applyReconfigureTransaction(active, nextOptions, ctx, '切换 OverlayFS 模式'))) {
+        return
+      }
       ctx.ui.notify(
         nextOverlay
           ? '已开启 OverlayFS 透明纸模式 (CoW)！所有修改均在隔离层，原项目纹丝不动。可用 /sandbox-diff、/sandbox-rollback、/sandbox-commit 管理变更。'

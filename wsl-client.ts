@@ -8,7 +8,6 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
-import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { OverlayDiff } from './overlay.ts'
 import type { ExecOptions, ExecResult, QuotaBackend, SandboxBackend, SandboxOptions } from './sandbox.ts'
@@ -54,18 +53,37 @@ const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 const RPC_SERVER_HOST_PATH = resolve(CURRENT_DIR, 'rpc-server.ts')
 
 /**
- * 将 Windows 路径转换为 WSL /mnt/<drive>/... 路径；
- * 相对路径与已是 POSIX 的路径仅统一斜杠，保持语义不变。
+ * 将 Windows 路径转换为 WSL POSIX 路径（完整保留合法的首尾空格！）：
+ * - `\\?\D:\foo` / `D:\foo`                  -> `/mnt/d/foo`
+ * - `\\wsl.localhost\<Distro>\home\u\proj`   -> `/home/u/proj`
+ * - `\\wsl$\<Distro>\home\u\proj`            -> `/home/u/proj`
+ * - 相对路径与已是 POSIX 的路径仅统一反斜杠为正斜杠
  */
 export function windowsPathToWsl(inputPath: string): string {
-  const trimmed = inputPath.trim()
-  const driveMatch = /^([a-zA-Z]):(?:[\\/](.*))?$/.exec(trimmed)
+  let p = inputPath
+  // 剥离 Windows 扩展长路径前缀 \\?\UNC\... 与 \\?\D:\...
+  if (/^\\\\\?\\UNC\\/i.test(p)) {
+    p = `\\\\${p.slice(8)}`
+  } else if (/^\\\\\?\\[a-zA-Z]:/.test(p)) {
+    p = p.slice(4)
+  }
+
+  // 处理 WSL UNC 共享路径：\\wsl.localhost\<Distro>\... 或 \\wsl$\<Distro>\...
+  const wslUncMatch = /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)[\\/][^\\/]+(?:[\\/](.*))?$/i.exec(p)
+  if (wslUncMatch) {
+    const rest = (wslUncMatch[1] ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
+    return rest ? `/${rest}` : '/'
+  }
+
+  // 处理标准 Windows 盘符路径：D:\foo 或 D:/foo
+  const driveMatch = /^([a-zA-Z]):(?:[\\/](.*))?$/.exec(p)
   if (driveMatch) {
     const drive = driveMatch[1].toLowerCase()
     const rest = (driveMatch[2] ?? '').replace(/\\/g, '/')
     return rest ? `/mnt/${drive}/${rest}` : `/mnt/${drive}`
   }
-  return trimmed.replace(/\\/g, '/')
+
+  return p.replace(/\\/g, '/')
 }
 
 /** 构造远程 WSL 的 NDJSON 长驻客户端 */
@@ -131,13 +149,7 @@ async function createWslRpcClient(
     failAllPending(`WSL 沙箱守护进程异常退出 (code=${code}, signal=${signal})${tail}`)
   })
 
-  const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
-  rl.on('line', (line) => {
-    if (Buffer.byteLength(line, 'utf-8') > MAX_RPC_LINE_BYTES) {
-      failAllPending(`收到超过 ${MAX_RPC_LINE_BYTES} bytes 的异常 RPC 响应帧，已断开连接`)
-      proc.kill()
-      return
-    }
+  const handleResponseLine = (line: string) => {
     const trimmed = line.trim()
     if (!trimmed) return
     let msg: any
@@ -164,9 +176,48 @@ async function createWslRpcClient(
         entry.reject(err)
       }
     }
+  }
+
+  // 实时流式字节上限按行解码器（取代 node:readline，防止无换行符异常大流撑爆内存）
+  let outChunks: Buffer[] = []
+  let outBytes = 0
+  proc.stdout.on('data', (chunk: Buffer) => {
+    let offset = 0
+    while (offset < chunk.length) {
+      const nlIdx = chunk.indexOf(0x0a, offset)
+      if (nlIdx === -1) {
+        const slice = chunk.subarray(offset)
+        if (outBytes + slice.length > MAX_RPC_LINE_BYTES) {
+          outChunks = []
+          outBytes = 0
+          failAllPending(`收到超过 ${MAX_RPC_LINE_BYTES} bytes 的异常 RPC 响应帧，已断开连接`)
+          proc.kill()
+          return
+        }
+        outChunks.push(slice)
+        outBytes += slice.length
+        break
+      }
+
+      const slice = chunk.subarray(offset, nlIdx)
+      offset = nlIdx + 1
+      if (outBytes + slice.length > MAX_RPC_LINE_BYTES) {
+        outChunks = []
+        outBytes = 0
+        failAllPending(`收到超过 ${MAX_RPC_LINE_BYTES} bytes 的异常 RPC 响应帧，已断开连接`)
+        proc.kill()
+        return
+      }
+      outChunks.push(slice)
+      outBytes += slice.length
+      const fullLine = Buffer.concat(outChunks, outBytes).toString('utf-8').replace(/\r$/, '')
+      outChunks = []
+      outBytes = 0
+      handleResponseLine(fullLine)
+    }
   })
 
-  /** 带单帧上限与 drain 背压控制的串行 stdin 写入 */
+  /** 带单帧上限与 drain 背压控制的串行 stdin 写入（同时监听 close/error/exit 杜绝背压死锁） */
   function sendRaw(frame: Record<string, unknown>): Promise<void> {
     if (closed || !proc.stdin.writable) {
       return Promise.reject(new Error('WSL 沙箱守护进程已关闭'))
@@ -175,21 +226,40 @@ async function createWslRpcClient(
     if (Buffer.byteLength(payload, 'utf-8') > MAX_RPC_LINE_BYTES) {
       return Promise.reject(new Error(`RPC 请求帧超过上限 (${MAX_RPC_LINE_BYTES} bytes)`))
     }
-    writeChain = writeChain.then(
+    const writePromise = writeChain.then(
       () =>
         new Promise<void>((resolveWrite, rejectWrite) => {
-          if (closed || !proc.stdin.writable) {
+          if (closed || !proc.stdin.writable || proc.stdin.destroyed) {
             rejectWrite(new Error('WSL 沙箱守护进程已关闭'))
             return
           }
           if (proc.stdin.write(payload)) {
             resolveWrite()
-          } else {
-            proc.stdin.once('drain', resolveWrite)
+            return
           }
+          const cleanup = () => {
+            proc.stdin.removeListener('drain', onDrain)
+            proc.stdin.removeListener('error', onFail)
+            proc.stdin.removeListener('close', onFail)
+            proc.removeListener('exit', onFail)
+          }
+          const onDrain = () => {
+            cleanup()
+            resolveWrite()
+          }
+          const onFail = () => {
+            cleanup()
+            rejectWrite(new Error('WSL 沙箱守护进程在写入背压等待期间已关闭'))
+          }
+          proc.stdin.once('drain', onDrain)
+          proc.stdin.once('error', onFail)
+          proc.stdin.once('close', onFail)
+          proc.once('exit', onFail)
         }),
     )
-    return writeChain
+    // 防止单次写入失败永久毒化后续 writeChain
+    writeChain = writePromise.catch(() => {})
+    return writePromise
   }
 
   function call<T>(

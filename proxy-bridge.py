@@ -10,6 +10,7 @@
 """
 
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -90,10 +91,11 @@ def main() -> None:
     env["http_proxy"] = proxy_url
     env["https_proxy"] = proxy_url
     env["NO_PROXY"] = ""
+    env["no_proxy"] = ""
 
     try:
         completed = subprocess.run(cmd, env=env)
-        sys.exit(completed.returncode)
+        rc = completed.returncode
     except FileNotFoundError:
         print(f"execvp {cmd[0]}: No such file or directory", file=sys.stderr)
         sys.exit(127)
@@ -102,6 +104,17 @@ def main() -> None:
         sys.exit(126)
     finally:
         server.close()
+
+    # 若子进程死于信号（rc < 0），向自身还原同一终止信号，确保外层精准收到真实 signal（而非 247 畸形退出码）
+    if rc < 0:
+        sig = -rc
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+            os.kill(os.getpid(), sig)
+        except OSError:
+            pass
+        sys.exit(128 + sig)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

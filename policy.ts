@@ -55,6 +55,8 @@ export interface PolicyInput {
 
 export interface SandboxPolicy {
   readonly workspaceDir: string
+  /** 工作区底层文件系统是否大小写不敏感（如 WSL 的 /mnt/<drive> NTFS DrvFS） */
+  readonly isCaseInsensitive: boolean
   readonly readOnly: boolean
   readonly protectGit: boolean
   readonly overlay: boolean
@@ -90,10 +92,49 @@ const FORBIDDEN_SYSTEM_PREFIXES = [
   '/root',
 ]
 
-/** 判断 target 是否等于 base 或位于 base 目录内部（比 startsWith 更严谨） */
-function isPathInside(target: string, base: string): boolean {
-  const rel = relative(base, target)
+/** 判断 target 是否等于 base 或位于 base 目录内部（支持大小写不敏感文件系统） */
+export function isPathInside(target: string, base: string, caseInsensitive = false): boolean {
+  const rel = caseInsensitive
+    ? relative(base.toLowerCase(), target.toLowerCase())
+    : relative(base, target)
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** 大小写不敏感判断相对路径是否触及 .git 目录（拦截 .git / .GIT / .Git 等 NTFS/DrvFS 绕过） */
+export function isGitRelativePath(relPath: string): boolean {
+  const segments = relPath.split(/[\\/]+/).filter(Boolean)
+  return segments.some((seg) => seg.toLowerCase() === '.git')
+}
+
+/** 纯只读探测目录是否位于大小写不敏感文件系统（如 WSL /mnt/d NTFS 或 macOS APFS） */
+function detectCaseInsensitiveDir(dirPath: string): boolean {
+  try {
+    const origStat = statSync(dirPath)
+    const parts = dirPath.split('/')
+    for (let i = parts.length - 1; i >= 1; i--) {
+      const seg = parts[i]
+      if (/[a-zA-Z]/.test(seg)) {
+        const flipped = seg.replace(/[a-zA-Z]/g, (c) =>
+          c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+        )
+        const testParts = [...parts]
+        testParts[i] = flipped
+        const testPath = testParts.join('/')
+        try {
+          const flippedStat = statSync(testPath)
+          if (flippedStat.dev === origStat.dev && flippedStat.ino === origStat.ino) {
+            return true
+          }
+          return false
+        } catch {
+          return false
+        }
+      }
+    }
+  } catch {
+    // 回落到 WSL DrvFS 前缀判断
+  }
+  return /^\/mnt\/[a-z](?:\/|$)/.test(dirPath)
 }
 
 /** 工作区路径真实化 + 防软链接越界到系统/敏感目录 */
@@ -174,6 +215,7 @@ function resolveTargetRealPath(absPath: string, depth = 0): string {
  */
 export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
   const workspaceDir = prepareSafeWorkspace(input.workspaceDir ?? './workspace')
+  const isCaseInsensitive = detectCaseInsensitiveDir(workspaceDir)
   const readOnly = input.readOnly ?? false
   const protectGit = input.protectGit ?? true
   const overlay = input.overlay ?? false
@@ -235,8 +277,8 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
 
     const realTarget = resolveTargetRealPath(absPath)
 
-    // 铁律 1：禁止越出工作区（同时拦截 ../ 穿越、目录软链逃逸、悬空文件软链逃逸）
-    if (!isPathInside(realTarget, workspaceDir)) {
+    // 铁律 1：禁止越出工作区（同时拦截 ../ 穿越、目录软链逃逸、悬空文件软链逃逸；兼容大小写不敏感挂载盘）
+    if (!isPathInside(realTarget, workspaceDir, isCaseInsensitive)) {
       throw new Error(
         `安全拦截 [${mode}]：路径越出工作区 (${targetPath} -> ${realTarget})`,
       )
@@ -247,8 +289,11 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
       throw new Error(`安全拦截 [write]：当前沙箱处于 readOnly 只读模式 (${targetPath})`)
     }
 
-    // 铁律 3：开启 protectGit 时禁止写入或篡改 .git 目录内任何内容
-    if (mode === 'write' && protectGit && isPathInside(realTarget, gitDir)) {
+    // 铁律 3：开启 protectGit 时禁止写入或篡改 .git（含 .GIT / .Git 等大小写变形，彻底封堵 WSL DrvFS 绕过）
+    const relToWorkspace = isCaseInsensitive
+      ? relative(workspaceDir.toLowerCase(), realTarget.toLowerCase())
+      : relative(workspaceDir, realTarget)
+    if (mode === 'write' && protectGit && (isPathInside(realTarget, gitDir, true) || isGitRelativePath(relToWorkspace))) {
       throw new Error(`安全拦截 [write]：.git 目录受只读保护，禁止修改 (${targetPath})`)
     }
 
@@ -257,6 +302,7 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
 
   return Object.freeze({
     workspaceDir,
+    isCaseInsensitive,
     readOnly,
     protectGit,
     overlay,

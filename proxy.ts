@@ -114,36 +114,173 @@ function findInjectedHeaders(
   return merged
 }
 
-/** 拦截私网 / 回环 / 云元数据 IP（防 SSRF） */
-function isBlockedIp(ip: string, allowLoopback: boolean): boolean {
-  const normalized = ip.toLowerCase().replace(/^::ffff:/, '')
-
-  if (normalized === '::1') {
-    return !allowLoopback
+function isBlockedIpv4Octets(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  allowLoopback: boolean,
+): boolean {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true // Fail-Closed
   }
-  if (
-    normalized.startsWith('fe80:') ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd') ||
-    normalized === '::'
-  ) {
-    return true
+  if (a === 127) return !allowLoopback               // 127.0.0.0/8 回环
+  if (a === 0) return true                           // 0.0.0.0/8
+  if (a === 10) return true                          // 10.0.0.0/8 内网
+  if (a === 169 && b === 254) return true            // 169.254.0.0/16 云元数据 (AWS/GCP/Azure)
+  if (a === 172 && b >= 16 && b <= 31) return true   // 172.16.0.0/12 内网
+  if (a === 192 && b === 168) return true            // 192.168.0.0/16 内网
+  if (a === 100 && b >= 64 && b <= 127) return true  // 100.64.0.0/10 CGNAT 内网
+  if (a >= 224) return true                          // 组播与保留段 (224.0.0.0/4+)
+  return false
+}
+
+/** 将任意合法 IPv6 字符串（含压缩 ::、全展开 0:0:...、内嵌十进制 IPv4）解析为 8 组 16 位整数 */
+function parseIpv6ToGroups(rawIp: string): number[] | null {
+  const ip = rawIp.split('%')[0].toLowerCase()
+  const halves = ip.split('::')
+  if (halves.length > 2) return null
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return []
+    const out: number[] = []
+    const tokens = part.split(':')
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok.includes('.')) {
+        // 内嵌 IPv4 仅允许出现在末尾
+        if (i !== tokens.length - 1) return null
+        const octets = tok.split('.').map((s) => (/^\d+$/.test(s) ? Number(s) : Number.NaN))
+        if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+          return null
+        }
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3])
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+        out.push(Number.parseInt(tok, 16))
+      }
+    }
+    return out
   }
 
-  const parts = normalized.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+  const left = parsePart(halves[0])
+  if (!left) return null
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null
+  }
+  const right = parsePart(halves[1])
+  if (!right) return null
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+/**
+ * 拦截私网 / 回环 / 云元数据 IP（防 SSRF）：
+ * 完整支持 128-bit IPv6 解析，杜绝十六进制 IPv4-mapped (::ffff:7f00:1 / ::ffff:a9fe:a9fe)、
+ * 非压缩回环 (0:0:0:0:0:0:0:1)、IPv4-compatible (::127.0.0.1) 与 NAT64/6to4 绕过！
+ */
+export function isBlockedIp(ip: string, allowLoopback: boolean): boolean {
+  const cleaned = normalizeHost(ip).split('%')[0]
+  const ipVer = isIP(cleaned)
+
+  if (ipVer === 4) {
+    const parts = cleaned.split('.').map(Number)
+    if (parts.length !== 4) return true
+    return isBlockedIpv4Octets(parts[0], parts[1], parts[2], parts[3], allowLoopback)
+  }
+
+  if (ipVer === 6) {
+    const g = parseIpv6ToGroups(cleaned)
+    if (!g) return true // 解析异常 Fail-Closed
+
+    // :: (未指定地址 0:0:0:0:0:0:0:0)
+    if (g.every((v) => v === 0)) return true
+
+    // ::1 (IPv6 回环，含非压缩 0:0:0:0:0:0:0:1)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+      return !allowLoopback
+    }
+
+    const checkEmbeddedIpv4 = (hi: number, lo: number) =>
+      isBlockedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff, allowLoopback)
+
+    // ::ffff:0:0/96 (IPv4-mapped，覆盖 ::ffff:127.0.0.1、::ffff:7f00:1、::ffff:a9fe:a9fe 等全部写法)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return checkEmbeddedIpv4(g[6], g[7])
+    }
+
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return checkEmbeddedIpv4(g[6], g[7])
+    }
+
+    // ::/96 (旧式 IPv4-compatible，如 ::127.0.0.1 / ::169.254.169.254)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return checkEmbeddedIpv4(g[6], g[7])
+    }
+
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return checkEmbeddedIpv4(g[6], g[7])
+    }
+
+    // 2002::/16 (6to4 内嵌 IPv4)
+    if (g[0] === 0x2002) {
+      return checkEmbeddedIpv4(g[1], g[2])
+    }
+
+    // fe80::/10 (Link-local) & fec0::/10 (Site-local) & fc00::/7 (ULA) & ff00::/8 (Multicast)
+    if ((g[0] & 0xffc0) === 0xfe80) return true
+    if ((g[0] & 0xffc0) === 0xfec0) return true
+    if ((g[0] & 0xfe00) === 0xfc00) return true
+    if ((g[0] & 0xff00) === 0xff00) return true
+
     return false
   }
 
-  const [a, b] = parts
-  if (a === 127) return !allowLoopback // 127.0.0.0/8 回环
-  if (a === 0) return true             // 0.0.0.0/8
-  if (a === 10) return true            // 10.0.0.0/8 内网
-  if (a === 169 && b === 254) return true // 169.254.0.0/16 云元数据服务 (AWS/GCP/Azure)
-  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12 内网
-  if (a === 192 && b === 168) return true          // 192.168.0.0/16 内网
-  if (a === 100 && b >= 64 && b <= 127) return true // CGNAT 内网
-  return false
+  // 非法 IP 字面量 Fail-Closed
+  return true
+}
+
+/** 解析 HTTPS CONNECT 目标（兼容 [ipv6]:port 与 host:port），严格校验合法端口 1..65535 */
+export function parseConnectTarget(rawTarget: string): { hostname: string; port: number } | null {
+  const trimmed = rawTarget.trim()
+  if (!trimmed) return null
+
+  let hostname: string
+  let portStr: string | undefined
+
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']')
+    if (closeIdx <= 1) return null
+    hostname = trimmed.slice(1, closeIdx)
+    const rest = trimmed.slice(closeIdx + 1)
+    if (rest) {
+      if (!rest.startsWith(':')) return null
+      portStr = rest.slice(1)
+    }
+  } else {
+    const firstColon = trimmed.indexOf(':')
+    const lastColon = trimmed.lastIndexOf(':')
+    if (firstColon !== lastColon) {
+      // 未加方括号的裸 IPv6 地址视为畸形 CONNECT authority
+      return null
+    }
+    if (lastColon > 0) {
+      hostname = trimmed.slice(0, lastColon)
+      portStr = trimmed.slice(lastColon + 1)
+    } else {
+      hostname = trimmed
+    }
+  }
+
+  if (!hostname) return null
+  if (portStr === undefined) return { hostname, port: 443 }
+  if (!/^\d+$/.test(portStr)) return null
+  const port = Number(portStr)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { hostname, port }
 }
 
 /** 由宿主机解析 DNS 并校验真实 IP（防 SSRF & DNS Rebinding） */
@@ -335,10 +472,17 @@ export function startSandboxProxy(config: NetworkProxyConfig): Promise<RunningPr
         forwardHeaders[k.toLowerCase()] = v
       }
 
+      const targetPort = targetUrl.port ? Number(targetUrl.port) : 80
+      if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end(`Invalid target port: ${targetUrl.port}`)
+        return
+      }
+
       const upstreamReq = httpRequest(
         {
           host: check.ip,
-          port: targetUrl.port ? Number(targetUrl.port) : 80,
+          port: targetPort,
           method: req.method,
           path: `${targetUrl.pathname}${targetUrl.search}`,
           headers: forwardHeaders,
@@ -364,30 +508,64 @@ export function startSandboxProxy(config: NetworkProxyConfig): Promise<RunningPr
   })
 
   // 分支 C：HTTPS CONNECT 隧道（仅审查目标域名与解析后的 IP，不解密 TLS 内容）
-  server.on('connect', async (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
-    const rawTarget = req.url ?? ''
-    const lastColon = rawTarget.lastIndexOf(':')
-    const hostname = lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget
-    const port = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) : 443
-
-    const check = await validateForwardTarget(hostname, config)
-    if (!check.ok) {
-      clientSocket.write(
-        `HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${check.reason}\n`,
-      )
-      clientSocket.destroy()
-      return
-    }
-
-    const upstreamSocket = netConnect(port, check.ip, () => {
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (head.length > 0) upstreamSocket.write(head)
-      upstreamSocket.pipe(clientSocket)
-      clientSocket.pipe(upstreamSocket)
+  server.on('connect', (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
+    let upstreamSocket: Socket | undefined
+    // 关键：入口立即监听 clientSocket error，防止异步 DNS 解析期间对端 RST 导致宿主进程未捕获异常崩溃！
+    clientSocket.on('error', () => {
+      upstreamSocket?.destroy()
     })
 
-    upstreamSocket.on('error', () => clientSocket.destroy())
-    clientSocket.on('error', () => upstreamSocket.destroy())
+    void (async () => {
+      try {
+        const parsed = parseConnectTarget(req.url ?? '')
+        if (!parsed) {
+          if (!clientSocket.destroyed) {
+            clientSocket.write(
+              'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid CONNECT target or port\n',
+            )
+            clientSocket.destroy()
+          }
+          return
+        }
+
+        const check = await validateForwardTarget(parsed.hostname, config)
+        if (clientSocket.destroyed) return
+        if (!check.ok) {
+          clientSocket.write(
+            `HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${check.reason}\n`,
+          )
+          clientSocket.destroy()
+          return
+        }
+
+        upstreamSocket = netConnect(parsed.port, check.ip, () => {
+          if (clientSocket.destroyed) {
+            upstreamSocket?.destroy()
+            return
+          }
+          clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+          if (head.length > 0) upstreamSocket!.write(head)
+          upstreamSocket!.pipe(clientSocket)
+          clientSocket.pipe(upstreamSocket!)
+        })
+
+        upstreamSocket.on('error', () => {
+          if (!clientSocket.destroyed) clientSocket.destroy()
+        })
+      } catch (err) {
+        upstreamSocket?.destroy()
+        if (!clientSocket.destroyed) {
+          try {
+            clientSocket.write(
+              `HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nProxy CONNECT error: ${(err as Error).message}\n`,
+            )
+          } catch {
+            // 忽略写入失败
+          }
+          clientSocket.destroy()
+        }
+      }
+    })()
   })
 
   return new Promise((resolvePromise, rejectPromise) => {

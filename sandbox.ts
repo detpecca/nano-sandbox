@@ -4,19 +4,25 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createOverlayWorkspace } from './overlay.ts'
+import {
+  createOverlayWorkspace,
+  readRegularFileSafe,
+  writeRegularFileSafe,
+} from './overlay.ts'
 import type { OverlayDiff, OverlayWorkspace } from './overlay.ts'
-import { createPolicy } from './policy.ts'
+import { createPolicy, isPathInside } from './policy.ts'
 import type { PolicyInput, SandboxPolicy } from './policy.ts'
 import { startSandboxProxy } from './proxy.ts'
 import type { RunningProxy } from './proxy.ts'
@@ -100,6 +106,8 @@ interface Invocation {
   cwd?: string
   extraPathDir?: string
   hostEnv?: Record<string, string>
+  /** 若使用 systemd-run --user --scope，记录 unit 名用于超时/中断时整 Cgroup 灭口（防 setsid 逃逸） */
+  cgroupUnit?: string
   /** 若存在，作为第 4 个 stdio (fd 3) 透传给 bwrap --seccomp 3 */
   seccompFd?: number
   cleanup: () => void
@@ -123,19 +131,97 @@ const SANDBOX_PROXY_SOCK = '/run/nano-proxy/proxy.sock'
 const SANDBOX_PROXY_BRIDGE = '/run/nano-proxy/bridge.py'
 const SANDBOX_NODE_MOUNT = '/opt/node'
 
+export type ExternalNodeMount =
+  | { kind: 'dir'; rootDir: string }
+  | { kind: 'file'; binPath: string }
+
+/** 绝不能整目录作为 Node 根目录挂载的宽泛公共/根路径（精确命中时降级单文件挂载） */
+const FORBIDDEN_NODE_EXACT_ROOTS = new Set([
+  '/',
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/etc',
+  '/opt',
+  '/var',
+  '/tmp',
+  '/home',
+  '/root',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/run',
+  '/mnt',
+])
+
+/** 绝不能从其子树整目录挂载的系统敏感路径 */
+const FORBIDDEN_NODE_SYSTEM_TREES = [
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/etc',
+  '/root',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/run',
+]
+
 /**
  * 若当前 Node 运行时安装在 /usr 之外（如 ~/.local/node、~/.nvm、~/.fnm），
- * 返回其安装根目录以便只读挂载进沙箱（绝不暴露整个 $HOME，同时让沙箱能跑 node/npm）。
+ * 计算最小权限只读挂载方案：
+ * - 若位于独立工具根目录（如 ~/.local/node），整目录只读挂到 /opt/node（保留 npm/npx 可用）；
+ * - 若位于宽泛公共/用户目录（如 ~/bin/node、~/.local/bin/node、/bin/node），严禁把整个 $HOME、~/.local 或 /
+ *   挂载进沙箱！自动退化为仅只读挂载单个 node 二进制文件！
  */
-function detectExternalNodeRoot(): string | undefined {
-  const execBin = process.execPath
+export function detectExternalNodeMount(
+  execBin = process.execPath,
+  homeDir = process.env.HOME,
+): ExternalNodeMount | undefined {
   if (!execBin || execBin.startsWith('/usr/')) return undefined
-  const binDir = dirname(execBin)
-  const rootDir = dirname(binDir)
-  if (existsSync(resolve(binDir, 'node'))) {
-    return rootDir
+  if (!existsSync(execBin)) return undefined
+
+  let realBin: string
+  try {
+    realBin = realpathSync(execBin)
+  } catch {
+    realBin = execBin
   }
-  return undefined
+  if (realBin.startsWith('/usr/')) return undefined
+
+  const binDir = dirname(realBin)
+  const rootDir = dirname(binDir)
+
+  const forbidden = new Set<string>(FORBIDDEN_NODE_EXACT_ROOTS)
+  if (homeDir && existsSync(homeDir)) {
+    try {
+      const realHome = realpathSync(homeDir)
+      forbidden.add(realHome)
+      forbidden.add(resolve(realHome, '.local'))
+      forbidden.add(resolve(realHome, '.config'))
+      forbidden.add(resolve(realHome, '.cache'))
+    } catch {
+      forbidden.add(homeDir)
+      forbidden.add(resolve(homeDir, '.local'))
+    }
+  }
+
+  // 仅当 binDir 名为 'bin' 且其父目录不是任何公共/敏感根目录或系统子树时，才允许整目录挂载
+  if (
+    binDir.endsWith('/bin') &&
+    !forbidden.has(rootDir) &&
+    !FORBIDDEN_NODE_SYSTEM_TREES.some((p) => isPathInside(rootDir, p))
+  ) {
+    return { kind: 'dir', rootDir }
+  }
+
+  return { kind: 'file', binPath: realBin }
 }
 
 // ==========================================
@@ -216,7 +302,8 @@ function createBoundedCollector(maxBytes: number) {
       }
     },
     finish(): { text: string; truncated: boolean } {
-      const raw = Buffer.concat(chunks, keptBytes).toString('utf-8').trim()
+      // 仅去除末尾空白/换行，绝不裁剪首列空格（避免破坏 `git status --porcelain` 的 ' M foo.ts' 等格式语义）
+      const raw = Buffer.concat(chunks, keptBytes).toString('utf-8').trimEnd()
       if (!truncated) {
         return { text: raw, truncated: false }
       }
@@ -230,13 +317,36 @@ function createBoundedCollector(maxBytes: number) {
 }
 
 // ==========================================
-// 积木 2：Linux 进程组清理（通用超时刹车）
+// 积木 2：Linux 进程组 + Cgroup Scope 整组清理（防 setsid 孙进程逃逸与孤儿进程泄漏）
 // ==========================================
-function killProcessGroup(pid: number): void {
+function killProcessGroup(
+  pid: number,
+  cgroupUnit?: string,
+  runtimeDir?: string,
+): void {
   try {
     process.kill(-pid, 'SIGTERM')
   } catch {
-    return
+    // 进程组可能已退出
+  }
+
+  if (cgroupUnit) {
+    // 直接通过 systemd-user 对整个 Cgroup scope 内所有进程（含 setsid 逃逸孙进程）内核级灭口
+    try {
+      spawnSync(
+        'systemctl',
+        ['--user', 'kill', '--kill-whom=all', '-s', 'SIGKILL', cgroupUnit],
+        {
+          env: runtimeDir
+            ? { PATH: '/usr/local/bin:/usr/bin:/bin', XDG_RUNTIME_DIR: runtimeDir }
+            : { PATH: '/usr/local/bin:/usr/bin:/bin' },
+          stdio: 'ignore',
+          timeout: 1000,
+        },
+      )
+    } catch {
+      // 忽略 unit 已自然退出
+    }
   }
 
   const forceTimer = setTimeout(() => {
@@ -249,6 +359,41 @@ function killProcessGroup(pid: number): void {
 
   forceTimer.unref()
 }
+
+/** 读取当前容器/进程实际允许运行的 CPU 核心 ID 列表（修复非 0 核 cpuset 容器硬编码 taskset -c 0 失败） */
+function detectAllowedCpuList(maxCores: number): string {
+  try {
+    const status = readFileSync('/proc/self/status', 'utf-8')
+    const match = /^Cpus_allowed_list:\s*(.+)$/m.exec(status)
+    if (match) {
+      const ids: number[] = []
+      for (const part of match[1].trim().split(',')) {
+        const range = part.trim().split('-')
+        if (range.length === 1) {
+          const n = Number(range[0])
+          if (Number.isInteger(n) && n >= 0) ids.push(n)
+        } else if (range.length === 2) {
+          const start = Number(range[0])
+          const end = Number(range[1])
+          if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end >= start) {
+            for (let c = start; c <= end && ids.length < maxCores; c++) {
+              ids.push(c)
+            }
+          }
+        }
+        if (ids.length >= maxCores) break
+      }
+      if (ids.length > 0) {
+        return ids.slice(0, maxCores).join(',')
+      }
+    }
+  } catch {
+    // 非 Linux 或无法读取 /proc/self/status 时回退
+  }
+  return maxCores === 1 ? '0' : `0-${maxCores - 1}`
+}
+
+let scopeUnitSeq = 0
 
 /**
  * 严格判定当前后端能否满足 Seccomp 策略（Fail-Closed，绝不静默跳过后虚报 ON）：
@@ -308,11 +453,14 @@ function buildBwrapInvocation(
     '--tmpfs', '/tmp',
   ]
 
-  // 若宿主机 Node 安装在 /usr 外（如 ~/.local/node），仅只读挂载该工具目录进 /opt/node
-  const externalNodeRoot = detectExternalNodeRoot()
+  // 若宿主机 Node 安装在 /usr 外（如 ~/.local/node），按最小权限只读挂载进 /opt/node（绝不暴露 $HOME / ~/.local / /）
+  const externalNode = detectExternalNodeMount()
   let extraPathDir: string | undefined
-  if (externalNodeRoot) {
-    bwrapArgs.push('--ro-bind', externalNodeRoot, SANDBOX_NODE_MOUNT)
+  if (externalNode?.kind === 'dir') {
+    bwrapArgs.push('--ro-bind', externalNode.rootDir, SANDBOX_NODE_MOUNT)
+    extraPathDir = `${SANDBOX_NODE_MOUNT}/bin`
+  } else if (externalNode?.kind === 'file') {
+    bwrapArgs.push('--ro-bind', externalNode.binPath, `${SANDBOX_NODE_MOUNT}/bin/node`)
     extraPathDir = `${SANDBOX_NODE_MOUNT}/bin`
   }
 
@@ -326,11 +474,35 @@ function buildBwrapInvocation(
     bwrapArgs.push(policy.readOnly ? '--ro-bind' : '--bind', policy.workspaceDir, '/workspace')
   }
 
-  // 嵌套只读挂载锁死 .git：内部文件只读 (EROFS)，目录挂载点本身无法 rm/mv (EBUSY)
+  // 嵌套只读挂载锁死 .git（先用 lstatSync 校验禁止软链！彻底堵死 .git -> ../tmp 越界挂载逃逸）
   if (!policy.readOnly && policy.protectGit) {
-    const gitPath = resolve(policy.workspaceDir, '.git')
-    if (existsSync(gitPath)) {
-      bwrapArgs.push('--ro-bind', gitPath, '/workspace/.git')
+    const gitCandidates = new Set<string>(['.git'])
+    if (policy.isCaseInsensitive) {
+      try {
+        for (const entry of readdirSync(policy.workspaceDir)) {
+          if (entry.toLowerCase() === '.git') gitCandidates.add(entry)
+        }
+      } catch {
+        // 忽略
+      }
+    }
+    for (const gitEntryName of gitCandidates) {
+      const gitPath = resolve(policy.workspaceDir, gitEntryName)
+      let st: ReturnType<typeof lstatSync> | undefined
+      try {
+        st = lstatSync(gitPath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw err
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          `安全拦截 [bwrap]：检测到工作区内的 "${gitEntryName}" 为符号链接，在 protectGit: true 下拒绝越界只读挂载`,
+        )
+      }
+      if (st.isDirectory() || st.isFile()) {
+        bwrapArgs.push('--ro-bind', gitPath, `/workspace/${gitEntryName}`)
+      }
     }
   }
 
@@ -433,16 +605,44 @@ function buildLandlockInvocation(
     '--ro', '/usr',
     '--ro', '/etc/ld.so.cache',
     '--ro', '/etc/alternatives',
+    '--ro', '/dev/zero',
+    '--ro', '/dev/urandom',
+    '--ro', '/dev/random',
     policy.readOnly ? '--ro' : '--rw', policy.workspaceDir,
     '--rw', scratchDir,
     '--rw', '/dev/null',
   ]
 
-  const externalNodeRoot = detectExternalNodeRoot()
+  // 联网或代理模式补齐 CA 证书与 DNS 解析配置只读白名单（修复 Landlock 联网 HTTPS / DNS 被 EACCES 拒死）
+  if (policy.network === true || proxySocketPath) {
+    for (const roNetPath of ['/etc/ssl', '/etc/ca-certificates', '/usr/share/ca-certificates']) {
+      if (existsSync(roNetPath)) llArgs.push('--ro', roNetPath)
+    }
+  }
+  if (policy.network === true) {
+    for (const dnsPath of ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf']) {
+      if (existsSync(dnsPath)) {
+        llArgs.push('--ro', dnsPath)
+        try {
+          const realDns = realpathSync(dnsPath)
+          if (realDns !== dnsPath) {
+            llArgs.push('--ro', realDns)
+          }
+        } catch {
+          // 忽略无法解析的软链
+        }
+      }
+    }
+  }
+
+  const externalNode = detectExternalNodeMount()
   let extraPathDir: string | undefined
-  if (externalNodeRoot) {
-    llArgs.push('--ro', externalNodeRoot)
-    extraPathDir = `${externalNodeRoot}/bin`
+  if (externalNode?.kind === 'dir') {
+    llArgs.push('--ro', externalNode.rootDir)
+    extraPathDir = `${externalNode.rootDir}/bin`
+  } else if (externalNode?.kind === 'file') {
+    llArgs.push('--ro', externalNode.binPath)
+    extraPathDir = dirname(externalNode.binPath)
   }
 
   // Landlock 降级模式叠加 Seccomp-BPF：
@@ -521,18 +721,20 @@ function wrapWithResourceLimits(
   quotaBackend: QuotaBackend,
   effectiveTimeoutMs = policy.timeoutMs,
 ): Invocation {
-  const cpuList = policy.maxCpuCores === 1 ? '0' : `0-${policy.maxCpuCores - 1}`
+  const cpuList = detectAllowedCpuList(policy.maxCpuCores)
   const cpuTimeSec = Math.max(1, Math.ceil(effectiveTimeoutMs / 1000) * policy.maxCpuCores)
 
   if (quotaBackend === 'cgroup-v2') {
     const runtimeDir = getUserRuntimeDir()
+    const cgroupUnit = `nano-sandbox-${process.pid}-${++scopeUnitSeq}.scope`
     // Cgroups v2 负责整棵进程树总物理内存(MemoryMax)、总进程数防 Fork 炸弹(TasksMax)、CPU 算力(CPUQuota)
-    // 同时叠加 taskset + prlimit --fsize/--cpu 限制单文件大小与可用核心列表
+    // 分配唯一 unit 名以便超时/中断时用 systemctl --user kill 灭杀包括 setsid 孙进程在内的整组进程
     return {
       ...inv,
       bin: 'systemd-run',
       argv: [
         '--user', '--scope', '--quiet',
+        `--unit=${cgroupUnit}`,
         '-p', `MemoryMax=${policy.memoryLimitBytes}`,
         '-p', 'MemorySwapMax=0',
         '-p', `CPUQuota=${policy.maxCpuCores * 100}%`,
@@ -546,18 +748,20 @@ function wrapWithResourceLimits(
         inv.bin,
         ...inv.argv,
       ],
+      cgroupUnit,
       hostEnv: runtimeDir ? { XDG_RUNTIME_DIR: runtimeDir } : undefined,
     }
   }
 
-  // 无 systemd 降级方案：taskset + prlimit 单进程硬限额
+  // 无 systemd 降级方案：使用 --data (RLIMIT_DATA) 限制堆/可写私有匿名内存而非 --as (RLIMIT_AS)，
+  // 既可拦截内存炸弹，又不会误杀 Node.js/V8 的 PROT_NONE 虚拟地址笼预留！
   return {
     ...inv,
     bin: 'taskset',
     argv: [
       '-c', cpuList,
       'prlimit',
-      `--as=${policy.memoryLimitBytes}`,
+      `--data=${policy.memoryLimitBytes}`,
       `--cpu=${cpuTimeSec}`,
       `--fsize=${policy.maxFileSizeBytes}`,
       '--',
@@ -694,7 +898,9 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     throw new Error(`Fail-Closed 拦截：缺少沙箱代理桥接脚本 ${PROXY_BRIDGE}`)
   }
 
-  const overlay = policy.overlay ? createOverlayWorkspace(policy.workspaceDir) : undefined
+  const overlay = policy.overlay
+    ? createOverlayWorkspace(policy.workspaceDir, { protectGit: policy.protectGit })
+    : undefined
 
   // 初始化即执行启动探针，过不了直接 Fail-Closed 拒绝启动（并回收已建的 overlay 临时目录）
   let backend: SandboxBackend
@@ -745,51 +951,63 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         : policy.timeoutMs
 
     let runningProxy: RunningProxy | undefined
-    if (typeof policy.network === 'object') {
-      runningProxy = await startSandboxProxy(policy.network)
+    let invocation: Invocation | undefined
+    try {
+      if (typeof policy.network === 'object') {
+        runningProxy = await startSandboxProxy(policy.network)
+      }
+
+      let rawInvocation: Invocation
+
+      if (backend === 'bwrap') {
+        rawInvocation = buildBwrapInvocation(
+          command,
+          args,
+          policy,
+          bwrapBin,
+          seccompApplied,
+          runningProxy?.socketPath,
+          overlay,
+        )
+      } else if (backend === 'landlock') {
+        rawInvocation = buildLandlockInvocation(
+          command,
+          args,
+          policy,
+          seccompApplied,
+          true,
+          runningProxy?.socketPath,
+        )
+      } else if (runningProxy) {
+        rawInvocation = {
+          bin: 'python3',
+          argv: [PROXY_BRIDGE, '--sock', runningProxy.socketPath, '--', command, ...args],
+          tmpDir: '/tmp',
+          cwd: policy.workspaceDir,
+          cleanup: () => {},
+        }
+      } else {
+        rawInvocation = {
+          bin: command,
+          argv: args,
+          tmpDir: '/tmp',
+          cwd: policy.workspaceDir,
+          cleanup: () => {},
+        }
+      }
+
+      // 统一在最外层套上硬件资源配额（优先 Cgroups v2 整组配额，无 systemd 时降级 rlimit）
+      invocation = wrapWithResourceLimits(rawInvocation, policy, quotaBackend, effectiveTimeoutMs)
+    } catch (err) {
+      invocation?.cleanup()
+      if (runningProxy) {
+        await runningProxy.close().catch(() => {})
+      }
+      throw err
     }
 
-    let rawInvocation: Invocation
-
-    if (backend === 'bwrap') {
-      rawInvocation = buildBwrapInvocation(
-        command,
-        args,
-        policy,
-        bwrapBin,
-        seccompApplied,
-        runningProxy?.socketPath,
-        overlay,
-      )
-    } else if (backend === 'landlock') {
-      rawInvocation = buildLandlockInvocation(
-        command,
-        args,
-        policy,
-        seccompApplied,
-        true,
-        runningProxy?.socketPath,
-      )
-    } else if (runningProxy) {
-      rawInvocation = {
-        bin: 'python3',
-        argv: [PROXY_BRIDGE, '--sock', runningProxy.socketPath, '--', command, ...args],
-        tmpDir: '/tmp',
-        cwd: policy.workspaceDir,
-        cleanup: () => {},
-      }
-    } else {
-      rawInvocation = {
-        bin: command,
-        argv: args,
-        tmpDir: '/tmp',
-        cwd: policy.workspaceDir,
-        cleanup: () => {},
-      }
-    }
-
-    // 统一在最外层套上硬件资源配额（优先 Cgroups v2 整组配额，无 systemd 时降级 rlimit）
-    const invocation = wrapWithResourceLimits(rawInvocation, policy, quotaBackend, effectiveTimeoutMs)
+    const activeInvocation = invocation
+    const runtimeDir = activeInvocation.hostEnv?.XDG_RUNTIME_DIR
 
     return new Promise((resolvePromise) => {
       const stdoutCollector = createBoundedCollector(policy.maxOutputBytes)
@@ -797,26 +1015,88 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       let timedOut = false
       let aborted = false
       let settled = false
+      let forceSettleTimer: ReturnType<typeof setTimeout> | undefined
 
-      const child = spawn(invocation.bin, invocation.argv, {
-        env: {
-          ...buildSafeEnv(invocation.tmpDir, policy.extraEnv, invocation.extraPathDir),
-          ...invocation.hostEnv,
-        },
-        cwd: invocation.cwd,
-        stdio:
-          invocation.seccompFd !== undefined
-            ? ['pipe', 'pipe', 'pipe', invocation.seccompFd]
-            : ['pipe', 'pipe', 'pipe'],
-        detached: true,
-      })
-
-      const onAbort = () => {
-        aborted = true
-        if (child.pid) {
-          killProcessGroup(child.pid)
+      const finish = (result: ExecResult) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (forceSettleTimer) clearTimeout(forceSettleTimer)
+        abortSignal?.removeEventListener('abort', onAbort)
+        activeInvocation.cleanup()
+        if (runningProxy) {
+          runningProxy.close().finally(() => resolvePromise(result))
+        } else {
+          resolvePromise(result)
         }
       }
+
+      let child: ReturnType<typeof spawn>
+      try {
+        child = spawn(activeInvocation.bin, activeInvocation.argv, {
+          env: {
+            ...buildSafeEnv(activeInvocation.tmpDir, policy.extraEnv, activeInvocation.extraPathDir),
+            ...activeInvocation.hostEnv,
+          },
+          cwd: activeInvocation.cwd,
+          // 关闭 stdin ('ignore')，防止需要读取标准输入 EOF 的命令永远挂死至超时
+          stdio:
+            activeInvocation.seccompFd !== undefined
+              ? ['ignore', 'pipe', 'pipe', activeInvocation.seccompFd]
+              : ['ignore', 'pipe', 'pipe'],
+          detached: true,
+        })
+      } catch (err) {
+        finish({
+          status: backend === 'plain' ? 'command_failed' : 'sandbox_failed',
+          backend,
+          quotaBackend,
+          exitCode: null,
+          signal: null,
+          stdout: '',
+          stderr: (err as Error).message,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          aborted: false,
+          sandboxError: backend === 'plain' ? undefined : `沙箱进程启动失败: ${(err as Error).message}`,
+        })
+        return
+      }
+
+      /** 终止进程组 + Cgroup scope，并设置流回收兜底定时器防止 setsid 逃逸进程永久挂起 exec() */
+      const triggerKill = (reason: 'aborted' | 'timeout') => {
+        if (reason === 'aborted') aborted = true
+        else timedOut = true
+        if (child.pid) {
+          killProcessGroup(child.pid, activeInvocation.cgroupUnit, runtimeDir)
+        }
+        if (!forceSettleTimer) {
+          forceSettleTimer = setTimeout(() => {
+            if (settled) return
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+            const out = stdoutCollector.finish()
+            const err = stderrCollector.finish()
+            finish({
+              status: aborted ? 'aborted' : 'timeout',
+              backend,
+              quotaBackend,
+              exitCode: child.exitCode,
+              signal: child.signalCode,
+              stdout: out.text,
+              stderr: err.text,
+              stdoutTruncated: out.truncated,
+              stderrTruncated: err.truncated,
+              timedOut,
+              aborted,
+            })
+          }, 700)
+          forceSettleTimer.unref()
+        }
+      }
+
+      const onAbort = () => triggerKill('aborted')
 
       if (abortSignal) {
         if (abortSignal.aborted) {
@@ -826,25 +1106,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         }
       }
 
-      const timer = setTimeout(() => {
-        timedOut = true
-        if (child.pid) {
-          killProcessGroup(child.pid)
-        }
-      }, effectiveTimeoutMs)
-
-      const finish = (result: ExecResult) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        abortSignal?.removeEventListener('abort', onAbort)
-        invocation.cleanup()
-        if (runningProxy) {
-          runningProxy.close().finally(() => resolvePromise(result))
-        } else {
-          resolvePromise(result)
-        }
-      }
+      const timer = setTimeout(() => triggerKill('timeout'), effectiveTimeoutMs)
 
       // 关键修复：必须监听 error 事件，防止 ENOENT/EACCES 变成未捕获异常崩掉主进程
       child.on('error', (err) => {
@@ -878,7 +1140,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           stderrTruncated: false,
           timedOut: false,
           aborted: false,
-          sandboxError: `沙箱进程启动失败 (${invocation.bin}): ${err.message}`,
+          sandboxError: `沙箱进程启动失败 (${activeInvocation.bin}): ${err.message}`,
         })
       })
 
@@ -993,15 +1255,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     if (overlay) {
       return overlay.readOverlayBuffer(relative(policy.workspaceDir, safePath), policy.maxReadFileBytes)
     }
-    const size = statSync(safePath).size
-    if (size > policy.maxReadFileBytes) {
-      const err = new Error(
-        `安全拦截 [read]：文件大小 (${size} bytes) 超过上限 maxReadFileBytes (${policy.maxReadFileBytes} bytes)，拒绝整文件读入内存 (${targetPath})`,
-      ) as NodeJS.ErrnoException
-      err.code = 'EFBIG'
-      throw err
-    }
-    return readFileSync(safePath)
+    return readRegularFileSafe(safePath, policy.maxReadFileBytes)
   }
 
   function readFile(targetPath: string): string {
@@ -1011,7 +1265,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function access(targetPath: string, mode: 'read' | 'write' = 'read'): void {
     const safePath = policy.assertPathAccess(targetPath, mode)
     if (overlay) {
-      overlay.accessOverlay(relative(policy.workspaceDir, safePath))
+      overlay.accessOverlay(relative(policy.workspaceDir, safePath), mode)
       return
     }
     const flags = mode === 'write' ? fsConstants.R_OK | fsConstants.W_OK : fsConstants.R_OK
@@ -1034,7 +1288,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       return
     }
     mkdirSync(dirname(safePath), { recursive: true })
-    writeFileSync(safePath, content, 'utf-8')
+    writeRegularFileSafe(safePath, content)
   }
 
   function editFile(targetPath: string, oldText: string, newText: string): void {
@@ -1043,11 +1297,12 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       overlay.editOverlayFile(relative(policy.workspaceDir, safePath), oldText, newText)
       return
     }
-    const current = readFileSync(safePath, 'utf-8')
+    const current = readRegularFileSafe(safePath, policy.maxReadFileBytes).toString('utf-8')
     if (!current.includes(oldText)) {
       throw new Error(`editFile 失败：在 ${targetPath} 中找不到要替换的文本`)
     }
-    writeFileSync(safePath, current.replace(oldText, newText), 'utf-8')
+    // 使用函数替换，避免 newText 中的 $$ / $& / $` / $' 被 String.replace 篡改
+    writeRegularFileSafe(safePath, current.replace(oldText, () => newText))
   }
 
   function requireOverlay(method: string): OverlayWorkspace {

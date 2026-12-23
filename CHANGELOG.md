@@ -2,6 +2,35 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.5.0] - 2026-12-22
+
+### Security (Critical & High Audit Fixes — 18 Issues Resolved)
+- **OverlayFS 进程内读写与 `commit()` 全面防软链逃逸 (#1, #2, #11)**：
+  - `overlay.ts` 新增逐段虚拟合并路径解析器，彻底拦截 `upperDir` 与 `lowerDir` 中任何指向工作区外的软链接与指向 `.git` 的写入；
+  - `commit()` 增加事务前全量审查（强制 `protectGit` 拦截 `.git` 任何改动、禁止提交越界软链、校验 `lowerDir` 祖先目录无软链）；写入前先移除 `lowerDir` 同名既有软链/类型冲突目录再以 `O_NOFOLLOW` 安全写入；
+  - 完整支持 Linux OverlayFS `opaque` 目录扩展属性（`user.overlay.opaque`/`trusted.overlay.opaque`），解决删建同名目录后旧文件残留或复活问题。
+- **Node 外部运行时最小权限挂载 (#3)**：`detectExternalNodeMount()` 对 `~/bin/node`、`~/.local/bin/node`、`/bin/node` 等宽泛公共/用户根目录不再整目录挂载，自动降级为仅只读挂载单个 `node` 二进制文件。
+- **代理防崩与 IPv6 全形态防 SSRF (#4, #5, #16)**：
+  - `proxy.ts` 为 HTTPS `CONNECT` 补齐 `try/catch`、入口级 `clientSocket.on('error')` 与端口范围 `1..65535` 强校验（杜绝单条畸形 CONNECT 击崩宿主/RPC 进程）；
+  - 重写 `isBlockedIp()` 为完整 128-bit IPv6 解析器，封堵十六进制 IPv4-mapped (`::ffff:7f00:1`/`::ffff:a9fe:a9fe`)、非压缩回环 (`0:0:0:0:0:0:0:1`)、IPv4-compatible (`::169.254.169.254`)、NAT64 (`64:ff9b::/96`) 与 6to4 绕过；
+  - `proxy-bridge.py` 同时清空 `no_proxy` 并正确向自身重发子进程终止信号（避免返回 `247` 畸形退出码）。
+- **`.git` 软链越界挂载与大小写绕过防护 (#6, #12)**：`buildBwrapInvocation` 改用 `lstatSync` 拒绝 `.git` 符号链接越界挂载；`policy.ts` 对大小写不敏感挂载盘（WSL DrvFS/NTFS）拦截 `.GIT`/`.Git` 等任意大小写变形。
+- **防 FIFO 阻塞主线程 (#7)**：`sandbox.ts` 与 `overlay.ts` 读写均采用 `O_NONBLOCK | O_NOFOLLOW` + `fstatSync().isFile()` 校验，瞬间拒绝命名管道与特殊设备；`landlock-exec.py` 禁止在可写目录内创建 FIFO/字符/块设备。
+- **Seccomp-BPF 封堵 `clone`/`clone3`、新挂载 API 与 x32 ABI 绕过 (#8)**：`seccomp.ts` 新增 `nr >= 0x40000000` (x32 ABI) 直接 `KILL`、`clone3 -> ENOSYS`（引导 glibc 降级至 `clone`）、`clone(flags)` 拦截全部 8 种 `CLONE_NEW*` 命名空间创建位，并封禁 `open_tree`/`move_mount`/`fsopen`/`fsconfig`/`fsmount`/`fspick`/`mount_setattr`。
+
+### Reliability & Compatibility
+- **`setsid` 逃逸进程清理与防永久挂起 (#9)**：Cgroups v2 为每次 `exec` 分配唯一 `--unit` scope，超时/中断时用 `systemctl --user kill --kill-whom=all -s SIGKILL` 整组灭杀（含 `setsid` 孙进程），并增加流回收兜底定时器防止 `exec()` 永久挂起。
+- **`rlimit` 降级兼容 Node/V8 与动态 CPU 核探测 (#10)**：改用 `prlimit --data`（Linux 4.7+ 精准约束可写私有匿名内存而不误杀 V8 虚拟地址预留）；动态读取 `/proc/self/status` 的 `Cpus_allowed_list` 修复非 0 核容器 `taskset -c 0` 失败。
+- **Landlock 联网白名单补齐 (#13)**：放行 `/dev/zero`、`/dev/urandom`、`/dev/random`，并在联网/代理模式下补齐 `/etc/ssl`、`/etc/resolv.conf` 及其软链目标。
+- **边界 Bug 与资源泄漏全清理 (#12, #14, #15, #17, #18)**：
+  - `windowsPathToWsl` 支持 `\\wsl.localhost\...`、`\\wsl$\...`、`\\?\D:\...` 并保留合法首尾空格；
+  - `editFile` / `editOverlayFile` 使用函数替换避免 `$$`/`$&` 被篡改；
+  - `exec()` 关闭 `stdin` (`'ignore'`) 防止等待 EOF 的命令卡死超时；
+  - 输出收集器改用 `.trimEnd()` 保留 `git status --porcelain` 首列空格；
+  - 修复 `startSandboxProxy` 异常路径句柄泄漏、RPC 背压 `drain` 死锁，并以实时字节上限流式解码器取代 `node:readline` 防无换行大流 OOM；
+  - `pi-extension.ts` 改为事务化更新 `currentOptions`（失败不污染状态）、全局配置解析失败严守 Fail-Closed、固定工作区基准路径并在 `tool_call` 中拒绝 FIFO。
+- `security.test.ts` 扩充至 **10 个套件 / 15 项自动化红队对抗回归测试**，Windows (WSL RPC + Pi 1.11.0) 与 Linux 双端全绿通过。
+
 ## [1.4.2] - 2026-12-21
 
 ### Fixed

@@ -8,14 +8,25 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { connect as netConnect } from 'node:net'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { loadSandboxConfig } from './config.ts'
-import { resolveSeccompApplied } from './sandbox.ts'
-import { createSandboxClient } from './wsl-client.ts'
+import { isGitRelativePath } from './policy.ts'
+import { isBlockedIp, parseConnectTarget, startSandboxProxy } from './proxy.ts'
+import { detectExternalNodeMount, resolveSeccompApplied } from './sandbox.ts'
+import { createSandboxClient, windowsPathToWsl } from './wsl-client.ts'
 
 const TEST_ROOT = resolve('./.tmp-security-test')
 
@@ -346,5 +357,334 @@ describe('6. Pi 1.11.0 access() 错误码语义（ENOENT vs ENOTDIR，普通 + O
       await overlayClient.close()
       rmSync(workDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('7. Critical #1 / #2 / #11：OverlayFS 软链逃逸、commit 软链/.git 拦截与 opaque 目录语义', () => {
+  it('拦截 upperDir 外部软链读写，防 commit 跟随 lowerDir 软链覆写宿主机、拦 .git 提交并正确处理 opaque 重建目录', async () => {
+    const workDir = resetTestDir('overlay-redteam')
+    const outsideDir = resetTestDir('overlay-outside-target')
+    const outsideSecret = join(outsideDir, 'host-secret.txt')
+    writeFileSync(outsideSecret, 'DO_NOT_TOUCH_HOST\n')
+
+    mkdirSync(join(workDir, 'src'), { recursive: true })
+    writeFileSync(join(workDir, 'src', 'a.txt'), 'A\n')
+    writeFileSync(join(workDir, 'src', 'b.txt'), 'B\n')
+
+    const client = await createSandboxClient({
+      workspaceDir: workDir,
+      overlay: true,
+      protectGit: true,
+      timeoutMs: 10_000,
+    })
+
+    try {
+      // PoC #1A: 沙箱在 upperDir 内造指向 /etc/passwd 的软链 -> 进程内 readFileBuffer 必须安全拦截！
+      const lnRes = await client.exec('sh', ['-c', 'ln -s /etc/passwd evil_passwd && ln -s /tmp evil_tmp'])
+      assert.equal(lnRes.status, 'ok')
+      await assert.rejects(
+        () => client.readFileBuffer(join(workDir, 'evil_passwd')),
+        /安全拦截/,
+      )
+      // PoC #1B: 通过 upperDir 目录软链写入宿主机 -> 必须立即拦截，绝不穿透 CoW！
+      await assert.rejects(
+        () => client.writeFile(join(workDir, 'evil_tmp', 'nano-sandbox-pwned-test.txt'), 'pwned'),
+        /安全拦截/,
+      )
+      await client.exec('rm', ['-f', 'evil_passwd', 'evil_tmp'])
+
+      // PoC #2B: 工作区初始无 .git 时，沙箱新建 .git/hooks 并尝试 commit -> 必须被 protectGit 拦死！
+      const gitMkRes = await client.exec('sh', ['-c', 'mkdir -p .git/hooks && echo evil > .git/hooks/pre-commit'])
+      assert.equal(gitMkRes.status, 'ok')
+      await assert.rejects(() => client.commit(), /安全拦截.*\.git/)
+      await client.rollback()
+
+      // PoC #11: rm -rf src && mkdir src && echo N > src/new.txt (触发 OverlayFS opaque 目录属性)
+      const opRes = await client.exec('sh', ['-c', 'rm -rf src && mkdir src && echo N > src/new.txt'])
+      assert.equal(opRes.status, 'ok')
+      // 已删的 src/a.txt 不可再穿透读出，必须报 ENOENT！
+      await assert.rejects(
+        () => client.readFileBuffer(join(workDir, 'src', 'a.txt')),
+        (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+      )
+      const d = await client.diff()
+      assert.ok(d.deleted.includes('src/a.txt'), `diff.deleted 应包含 src/a.txt，实际=${JSON.stringify(d)}`)
+      assert.ok(d.deleted.includes('src/b.txt'), `diff.deleted 应包含 src/b.txt，实际=${JSON.stringify(d)}`)
+      assert.ok(d.added.includes('src/new.txt'))
+
+      await client.commit()
+      assert.equal(existsSync(join(workDir, 'src', 'a.txt')), false, 'commit 后 src/a.txt 应从宿主机删除')
+      assert.equal(existsSync(join(workDir, 'src', 'b.txt')), false, 'commit 后 src/b.txt 应从宿主机删除')
+      assert.equal(readFileSync(join(workDir, 'src', 'new.txt'), 'utf-8').trim(), 'N')
+    } finally {
+      await client.close()
+    }
+
+    // PoC #2A (仅原生 Linux 测 symlink 到 lowerDir；Windows 宿主机不强依赖开发者模式 symlink 权限，但在 Linux 下严格实测！)
+    if (process.platform === 'linux') {
+      const linkPath = join(workDir, 'notes.txt')
+      symlinkSync(outsideSecret, linkPath)
+      const client2 = await createSandboxClient({ workspaceDir: workDir, overlay: true, protectGit: true })
+      try {
+        const repRes = await client2.exec('sh', ['-c', 'rm -f notes.txt && echo replaced > notes.txt'])
+        assert.equal(repRes.status, 'ok')
+        await client2.commit()
+        // 宿主机目标文件必须毫发无损，且 notes.txt 变成普通文件而非跟随软链覆写！
+        assert.equal(readFileSync(outsideSecret, 'utf-8'), 'DO_NOT_TOUCH_HOST\n')
+        assert.equal(lstatSync(linkPath).isSymbolicLink(), false)
+        assert.equal(readFileSync(linkPath, 'utf-8').trim(), 'replaced')
+      } finally {
+        await client2.close()
+      }
+    }
+
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  })
+})
+
+describe('8. Critical #3 + High #6 / #7 / #8：Node 挂载收紧、.git 软链防越界、FIFO 防挂死、Seccomp clone/x32 封堵', () => {
+  it('detectExternalNodeMount 对 ~/bin/node 与 ~/.local/bin/node 绝不暴露整个 $HOME 或 ~/.local', () => {
+    // 构造模拟目录校验逻辑（仅需文件存在）
+    const fakeHome = resetTestDir('fake-home')
+    mkdirSync(join(fakeHome, 'bin'), { recursive: true })
+    mkdirSync(join(fakeHome, '.local', 'bin'), { recursive: true })
+    mkdirSync(join(fakeHome, '.local', 'node', 'bin'), { recursive: true })
+    const flatBin = join(fakeHome, 'bin', 'node')
+    const localBin = join(fakeHome, '.local', 'bin', 'node')
+    const isolatedBin = join(fakeHome, '.local', 'node', 'bin', 'node')
+    writeFileSync(flatBin, '')
+    writeFileSync(localBin, '')
+    writeFileSync(isolatedBin, '')
+
+    try {
+      const m1 = detectExternalNodeMount(flatBin, fakeHome)
+      assert.equal(m1?.kind, 'file', '~/bin/node 必须降级为单文件挂载，绝不挂载整个 $HOME')
+      const m2 = detectExternalNodeMount(localBin, fakeHome)
+      assert.equal(m2?.kind, 'file', '~/.local/bin/node 必须降级为单文件挂载，绝不挂载 ~/.local')
+      if (process.platform === 'linux') {
+        const m3 = detectExternalNodeMount(isolatedBin, fakeHome)
+        assert.equal(m3?.kind, 'dir', '独立目录 ~/.local/node 可整目录只读挂载')
+      }
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true })
+    }
+  })
+
+  it('拦死 .git 软链越界挂载、拦死 FIFO 挂死主线程、Seccomp 拦截 clone(CLONE_NEWUSER)/clone3/fsopen/x32', async () => {
+    // 在原生 Linux 下用 /tmp（ext4）确保 mkfifo 与 symlink 100% 强制实测不被 DrvFS 跳过！
+    const workDir =
+      process.platform === 'linux'
+        ? (() => {
+            const d = '/tmp/nano-sandbox-sec-high-redteam'
+            rmSync(d, { recursive: true, force: true })
+            mkdirSync(d, { recursive: true })
+            return d
+          })()
+        : resetTestDir('sec-high-redteam')
+    const client = await createSandboxClient({
+      workspaceDir: workDir,
+      protectGit: true,
+      seccomp: true,
+      timeoutMs: 10_000,
+    })
+
+    try {
+      // PoC #8: Seccomp 必须拦住 clone(CLONE_NEWUSER) / clone3 / fsopen / x32 ABI，同时放行正常线程与 node
+      const seccompProbe = await client.exec('python3', [
+        '-c',
+        `import ctypes, errno, threading
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+# 1) clone(CLONE_NEWUSER | SIGCHLD) -> EPERM
+r1 = libc.syscall(56, 0x10000000 | 17, 0, 0, 0, 0)
+e1 = ctypes.get_errno()
+# 2) clone3 -> ENOSYS
+r2 = libc.syscall(435, 0, 0)
+e2 = ctypes.get_errno()
+# 3) fsopen -> EPERM
+r3 = libc.syscall(430, b'tmpfs', 0)
+e3 = ctypes.get_errno()
+# 4) 正常线程依然可用
+ok = []
+t = threading.Thread(target=lambda: ok.append(1))
+t.start(); t.join()
+print(f"r1={r1},e1={e1},r2={r2},e2={e2},r3={r3},e3={e3},thr={ok}")`,
+      ])
+      assert.equal(seccompProbe.status, 'ok', `seccomp probe failed: ${seccompProbe.stderr}`)
+      assert.ok(seccompProbe.stdout.includes('r1=-1,e1=1,'), `clone(CLONE_NEWUSER) 必须返回 EPERM: ${seccompProbe.stdout}`)
+      assert.ok(seccompProbe.stdout.includes('r2=-1,e2=38,'), `clone3 必须返回 ENOSYS: ${seccompProbe.stdout}`)
+      assert.ok(seccompProbe.stdout.includes('r3=-1,e3=1,'), `fsopen 必须返回 EPERM: ${seccompProbe.stdout}`)
+      assert.ok(seccompProbe.stdout.includes('thr=[1]'), `正常线程应放行: ${seccompProbe.stdout}`)
+
+      // PoC #8 (x32 ABI): 调用 0x40000000 | 272 必须被 Seccomp 直接 KILL (SIGSYS / 非 0 退出)
+      const x32Res = await client.exec('python3', [
+        '-c',
+        `import ctypes; libc = ctypes.CDLL('libc.so.6'); libc.syscall(0x40000000 | 272, 0); print('X32_ESCAPED')`,
+      ])
+      assert.ok(!x32Res.stdout.includes('X32_ESCAPED'), 'x32 ABI 调用绝不可穿透 Seccomp！')
+      assert.notEqual(x32Res.status, 'ok')
+
+      // PoC #7: 沙箱内 mkfifo p -> 进程内 readFileBuffer / writeFile 必须瞬间拒绝，绝不阻塞事件循环！
+      const fifoMake = await client.exec('sh', ['-c', 'mkfifo test_fifo 2>/dev/null && echo OK || echo UNSUPPORTED'])
+      if (process.platform === 'linux') {
+        assert.equal(fifoMake.stdout, 'OK', 'Linux ext4 下必须实际跑通 FIFO 拦截测试')
+      }
+      if (fifoMake.stdout.includes('OK')) {
+        const t0 = Date.now()
+        await assert.rejects(
+          () => client.readFileBuffer(join(workDir, 'test_fifo')),
+          (err: NodeJS.ErrnoException) => err.code === 'EINVAL' || /非普通文件/.test(err.message),
+        )
+        await assert.rejects(
+          () => client.writeFile(join(workDir, 'test_fifo'), 'block'),
+          (err: NodeJS.ErrnoException) => err.code === 'EINVAL' || /非普通文件/.test(err.message),
+        )
+        assert.ok(Date.now() - t0 < 2000, 'FIFO 检查必须瞬间拒绝不阻塞')
+        await client.exec('rm', ['-f', 'test_fifo'])
+      }
+
+      // PoC #6: 沙箱植入 .git -> ../tmp 软链 -> 下一次 exec 必须被安全拦截绝不越界挂载！
+      const gitLink = await client.exec('sh', ['-c', 'ln -s ../tmp .git 2>/dev/null && echo OK || echo UNSUPPORTED'])
+      if (process.platform === 'linux') {
+        assert.equal(gitLink.stdout, 'OK', 'Linux ext4 下必须实际跑通 .git 软链拦截测试')
+      }
+      if (gitLink.stdout.includes('OK')) {
+        await assert.rejects(
+          () => client.exec('sh', ['-c', 'echo should-not-run']),
+          /安全拦截.*\.git/,
+        )
+      }
+    } finally {
+      await client.close()
+      rmSync(workDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('9. High #4 & #5：代理防崩（异常 CONNECT 端口 / RST）与 IPv6 SSRF 全形态封堵', () => {
+  it('isBlockedIp 完整拦截十六进制 IPv4-mapped IPv6、非压缩回环、IPv4-compatible 与 NAT64', () => {
+    for (const bad of [
+      '127.0.0.1',
+      '169.254.169.254',
+      '::1',
+      '0:0:0:0:0:0:0:1',
+      '0:0:0:0:0:0:0:0',
+      '::',
+      '::ffff:127.0.0.1',
+      '::ffff:7f00:1',
+      '::ffff:a9fe:a9fe',
+      '0:0:0:0:0:ffff:7f00:1',
+      '::169.254.169.254',
+      '::7f00:1',
+      '64:ff9b::127.0.0.1',
+      '64:ff9b::a9fe:a9fe',
+      'fe80::1%eth0',
+      'fc00::1',
+      'fd12:3456::1',
+    ]) {
+      assert.equal(isBlockedIp(bad, false), true, `SSRF 地址必须拦截: ${bad}`)
+    }
+    assert.equal(isBlockedIp('93.184.216.34', false), false)
+    assert.equal(isBlockedIp('2606:2800:220:1:248:1893:25c8:1946', false), false)
+    assert.equal(isBlockedIp('0:0:0:0:0:0:0:1', true), false)
+    assert.equal(isBlockedIp('::ffff:7f00:1', true), false)
+  })
+
+  it('parseConnectTarget 拒绝越界/非法端口，真实 proxy 收到异常 CONNECT 不崩宿主进程', async () => {
+    assert.equal(parseConnectTarget('github.com:99999'), null)
+    assert.equal(parseConnectTarget('github.com:abc'), null)
+    assert.equal(parseConnectTarget('github.com:0'), null)
+    assert.equal(parseConnectTarget('::1'), null)
+    assert.deepEqual(parseConnectTarget('[::1]:8443'), { hostname: '::1', port: 8443 })
+    assert.deepEqual(parseConnectTarget('github.com:443'), { hostname: 'github.com', port: 443 })
+
+    if (process.platform === 'linux') {
+      const proxy = await startSandboxProxy({ allowedHosts: ['example.com'] })
+      try {
+        const resp = await new Promise<string>((resolveResp, rejectResp) => {
+          const sock = netConnect(proxy.socketPath, () => {
+            sock.write('CONNECT example.com:99999 HTTP/1.1\r\nHost: example.com:99999\r\n\r\n')
+          })
+          let buf = ''
+          sock.on('data', (d) => { buf += d.toString('utf-8') })
+          sock.on('end', () => resolveResp(buf))
+          sock.on('close', () => resolveResp(buf))
+          sock.on('error', rejectResp)
+        })
+        assert.ok(resp.includes('400 Bad Request'), `非法端口应返回 400 且不崩代理，实际=${resp}`)
+      } finally {
+        await proxy.close()
+      }
+    }
+  })
+})
+
+describe('10. High #9 / #10 / #12 / #14 / #15 / #18：setsid 清理、rlimit 跑 Node、UNC 路径、$ 替换、stdin EOF 与首列空格保留', () => {
+  it('windowsPathToWsl 支持 WSL UNC / 长路径且保留首尾空格；isGitRelativePath 拦大小写 .GIT', () => {
+    assert.equal(windowsPathToWsl('\\\\wsl.localhost\\Ubuntu\\home\\liting\\proj'), '/home/liting/proj')
+    assert.equal(windowsPathToWsl('\\\\wsl$\\Ubuntu\\tmp\\demo'), '/tmp/demo')
+    assert.equal(windowsPathToWsl('\\\\?\\D:\\Work\\dir '), '/mnt/d/Work/dir ')
+    assert.equal(windowsPathToWsl(' lead space/file.txt '), ' lead space/file.txt ')
+    assert.equal(isGitRelativePath('.GIT/hooks/pre-commit'), true)
+    assert.equal(isGitRelativePath('sub/.Git/config'), true)
+    assert.equal(isGitRelativePath('src/github.ts'), false)
+  })
+
+  it('cat 瞬间收 EOF 不卡死、stdout 保留首列空格、rlimit 可跑 node、setsid 超时不挂起', async () => {
+    const workDir = resetTestDir('misc-hardening')
+
+    // 1) 默认模式测试 stdin EOF (#15) + 首列空格保留 (#18) + setsid 超时不挂起 (#9)
+    const client = await createSandboxClient({
+      workspaceDir: workDir,
+      timeoutMs: 1200,
+    })
+    try {
+      const t0 = Date.now()
+      const catRes = await client.exec('cat')
+      assert.equal(catRes.status, 'ok')
+      assert.ok(Date.now() - t0 < 1000, 'cat 应立即收到 stdin EOF 退出，不能卡死超时')
+
+      const spaceRes = await client.exec('sh', ['-c', 'printf " M foo.ts\\n"'])
+      assert.equal(spaceRes.status, 'ok')
+      assert.equal(spaceRes.stdout, ' M foo.ts', 'stdout 必须保留首列空格')
+
+      const tsStart = Date.now()
+      const setsidRes = await client.exec('sh', ['-c', 'setsid sleep 93 >/dev/null 2>&1 & sleep 93'], { timeoutMs: 800 })
+      assert.equal(setsidRes.status, 'timeout')
+      assert.ok(Date.now() - tsStart < 3500, 'setsid 超时后绝不可永久挂起 exec()')
+    } finally {
+      await client.close()
+    }
+
+    // 2) rlimit 模式测试 Node/V8 不再因 --as 512MB 崩溃 (#10)
+    const rlimitClient = await createSandboxClient({
+      workspaceDir: workDir,
+      quotaBackend: 'rlimit',
+      memoryLimitBytes: 512 * 1024 * 1024,
+      timeoutMs: 10_000,
+    })
+    try {
+      assert.equal(rlimitClient.info.quotaBackend, 'rlimit')
+      const nodeRes = await rlimitClient.exec('node', ['-e', 'console.log("v8-rlimit-ok")'])
+      assert.equal(nodeRes.status, 'ok', `rlimit 下 Node 启动失败: ${nodeRes.stderr}`)
+      assert.equal(nodeRes.stdout, 'v8-rlimit-ok')
+    } finally {
+      await rlimitClient.close()
+    }
+
+    // 3) editFile 对 $$ / $& 原样替换 (#14，Linux 直测 createSandbox.editFile)
+    if (process.platform === 'linux') {
+      const { createSandbox } = await import('./sandbox.ts')
+      const sb = createSandbox({ workspaceDir: workDir })
+      try {
+        sb.writeFile('dollar.sh', 'echo PID\n')
+        sb.editFile('dollar.sh', 'PID', 'pid=$$ last=$&')
+        assert.equal(sb.readFile('dollar.sh'), 'echo pid=$$ last=$&\n')
+      } finally {
+        sb.dispose()
+      }
+    }
+
+    rmSync(workDir, { recursive: true, force: true })
   })
 })

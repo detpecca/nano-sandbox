@@ -2,25 +2,35 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 // Linux cBPF 指令操作码
-const BPF_LD_W_ABS = 0x20  // 从 struct seccomp_data 偏移量 k 读取 32 位无符号整数到累加器 A
-const BPF_JMP_JEQ_K = 0x15 // 若 A == k 则跳过 jt 条指令，否则跳过 jf 条
-const BPF_RET_K = 0x06     // 返回 Seccomp 决策值 k
+const BPF_LD_W_ABS = 0x20   // 从 struct seccomp_data 偏移量 k 读取 32 位无符号整数到累加器 A
+const BPF_JMP_JEQ_K = 0x15  // 若 A == k 则跳 jt，否则跳 jf
+const BPF_JMP_JGE_K = 0x35  // 若 A >= k (无符号) 则跳 jt，否则跳 jf
+const BPF_JMP_JSET_K = 0x45 // 若 (A & k) != 0 则跳 jt，否则跳 jf
+const BPF_RET_K = 0x06      // 返回 Seccomp 决策值 k
 
 // struct seccomp_data 字段偏移（小端序）
 const OFFSET_NR = 0      // 系统调用号 (uint32)
 const OFFSET_ARCH = 4    // CPU 架构标识 (uint32)
-const OFFSET_ARG0 = 16   // 第 1 个系统调用参数低 32 位 (如 socket() 的 domain)
+const OFFSET_ARG0 = 16   // 第 1 个系统调用参数低 32 位（如 clone 的 flags 或 socket 的 domain）
 
 const AUDIT_ARCH_X86_64 = 0xc000003e
+const X32_SYSCALL_BIT = 0x40000000 // x32 ABI 标志位：arch 仍为 AUDIT_ARCH_X86_64，必须显式拦截！
 
 // Seccomp 返回动作
-const SECCOMP_RET_KILL_PROCESS = 0x80000000 // 非法架构直接秒杀（防 32 位 int 0x80 绕过）
-const SECCOMP_RET_ERRNO_EPERM = 0x00050001  // 拒绝并返回 errno=1 (EPERM: Operation not permitted)
+const SECCOMP_RET_KILL_PROCESS = 0x80000000 // 非法架构或 x32 ABI 直接秒杀
+const SECCOMP_RET_ERRNO_EPERM = 0x00050001  // 拒绝并返回 errno=1 (EPERM)
+const SECCOMP_RET_ERRNO_ENOSYS = 0x00050026 // 返回 errno=38 (ENOSYS)，引导 glibc 从 clone3 优雅降级至 clone
 const SECCOMP_RET_ALLOW = 0x7fff0000        // 放行
 
 const SYS_SOCKET_X86_64 = 41
+const SYS_CLONE_X86_64 = 56
+const SYS_CLONE3_X86_64 = 435
+
 const AF_INET = 2
 const AF_INET6 = 10
+
+// Linux 全部 8 种 Namespace 创建标志位掩码（CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWTIME）
+const CLONE_NEW_NS_MASK = 0x7e020080
 
 export interface BlockedSyscall {
   nr: number
@@ -31,7 +41,7 @@ export interface BlockedSyscall {
 /**
  * Linux x86_64 高危系统调用黑名单（Docker 默认 Seccomp 策略精华版）：
  * 既不误伤 sh / python / node / git / curl 等正常开发工具，
- * 又大幅砍掉历史上引发内核 0-day 逃逸与跨进程窃密的高危入口。
+ * 又大幅砍掉历史上引发内核 0-day 逃逸、新旧挂载 API 与跨进程窃密的高危入口。
  */
 export const BLOCKED_SYSCALLS_X86_64: readonly BlockedSyscall[] = [
   // 1. 跨进程调试与内存读写（防 Landlock 模式下窃取同用户其他进程内存）
@@ -47,13 +57,20 @@ export const BLOCKED_SYSCALLS_X86_64: readonly BlockedSyscall[] = [
   { nr: 249, name: 'request_key', reason: '禁止内核 keyring 操作' },
   { nr: 250, name: 'keyctl', reason: '禁止内核 keyring 提权面' },
 
-  // 3. 命名空间套娃与挂载篡改（防止沙箱内再开 UserNS 扩大内核攻击面）
+  // 3. 命名空间套娃与新旧挂载 API 篡改（防止沙箱内再开 UserNS 或新挂载 API 扩大内核攻击面）
   { nr: 165, name: 'mount', reason: '禁止挂载文件系统' },
   { nr: 166, name: 'umount2', reason: '禁止卸载文件系统' },
   { nr: 155, name: 'pivot_root', reason: '禁止切换根文件系统' },
   { nr: 272, name: 'unshare', reason: '禁止沙箱内套娃创建新 Namespace' },
   { nr: 308, name: 'setns', reason: '禁止切换 Namespace' },
   { nr: 304, name: 'open_by_handle_at', reason: '禁止经典容器逃逸调用 open_by_handle_at' },
+  { nr: 428, name: 'open_tree', reason: '禁止 Linux 5.2+ 新挂载 API open_tree' },
+  { nr: 429, name: 'move_mount', reason: '禁止 Linux 5.2+ 新挂载 API move_mount' },
+  { nr: 430, name: 'fsopen', reason: '禁止 Linux 5.2+ 新挂载 API fsopen' },
+  { nr: 431, name: 'fsconfig', reason: '禁止 Linux 5.2+ 新挂载 API fsconfig' },
+  { nr: 432, name: 'fsmount', reason: '禁止 Linux 5.2+ 新挂载 API fsmount' },
+  { nr: 433, name: 'fspick', reason: '禁止 Linux 5.2+ 新挂载 API fspick' },
+  { nr: 442, name: 'mount_setattr', reason: '禁止修改挂载属性 mount_setattr' },
 
   // 4. 内核模块、热重启与底层硬件特权
   { nr: 175, name: 'init_module', reason: '禁止加载内核模块' },
@@ -75,7 +92,14 @@ export interface SeccompBuildOptions {
   blockInetSockets?: boolean
 }
 
-type BpfInsn = [code: number, jt: number, jf: number, k: number]
+type LabelTarget = 'allow' | 'eperm' | 'enosys' | 'kill' | 'after_clone' | 'after_socket'
+
+interface SymbolicInsn {
+  code: number
+  jt: number | LabelTarget
+  jf: number | LabelTarget
+  k: number
+}
 
 export function isSeccompSupportedArch(): boolean {
   return process.platform === 'linux' && process.arch === 'x64'
@@ -84,6 +108,14 @@ export function isSeccompSupportedArch(): boolean {
 /**
  * 纯手工编译 Linux 内核原生 cBPF 字节码（零外部依赖）：
  * 每条指令为 8 字节小端序 struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; }
+ *
+ * 防护链路：
+ * 1) 校验 AUDIT_ARCH_X86_64（防 32 位 int 0x80 绕过）
+ * 2) 校验 nr < 0x40000000（防 x32 ABI 高位绕过，x32 下 arch 同样为 AUDIT_ARCH_X86_64！）
+ * 3) clone3 -> ENOSYS（引导 glibc 自动退回到 clone，再由下方参数位掩码拦截命名空间创建）
+ * 4) clone(flags) -> 若含 CLONE_NEW* 命名空间位，返回 EPERM（不影响普通 fork / pthread）
+ * 5) 高危系统调用黑名单（含全部新挂载 API）-> EPERM
+ * 6) 可选 socket(AF_INET/AF_INET6) -> EPERM（Landlock 无 Network Namespace 时实现内核级断网）
  */
 export function buildSeccompBpf(options: SeccompBuildOptions = {}): Buffer {
   if (!isSeccompSupportedArch()) {
@@ -91,49 +123,74 @@ export function buildSeccompBpf(options: SeccompBuildOptions = {}): Buffer {
   }
 
   const blockInetSockets = options.blockInetSockets ?? false
-  const insns: BpfInsn[] = []
+  const program: SymbolicInsn[] = []
+  const labels = new Map<LabelTarget, number>()
 
-  // 1. 架构校验：防止攻击者用 32 位兼容系统调用（int 0x80）绕过 x86_64 调用号黑名单
-  insns.push([BPF_LD_W_ABS, 0, 0, OFFSET_ARCH])
-  insns.push([BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH_X86_64])
-  insns.push([BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS])
+  // 1. 架构校验：非 x86_64 直接 KILL
+  program.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARCH })
+  program.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 'kill', k: AUDIT_ARCH_X86_64 })
 
-  // 2. 加载当前系统调用号 nr
-  insns.push([BPF_LD_W_ABS, 0, 0, OFFSET_NR])
+  // 2. 加载系统调用号 nr，拦截 x32 ABI（nr >= 0x40000000）直接 KILL
+  program.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_NR })
+  program.push({ code: BPF_JMP_JGE_K, jt: 'kill', jf: 0, k: X32_SYSCALL_BIT })
 
-  // 3. 逐条比对高危黑名单；命中统一跳到最后一条 SECCOMP_RET_ERRNO_EPERM
-  //    黑名单之后尾部结构：
-  //    - 普通模式（2 条）：[ALLOW, EPERM] -> 尾部在 EPERM 之前有 1 条指令
-  //    - 封网模式（6 条）：[JEQ socket, LD arg0, JEQ AF_INET, JEQ AF_INET6, ALLOW, EPERM] -> EPERM 之前有 5 条指令
-  const tailBeforeDeny = blockInetSockets ? 5 : 1
-  const totalDeny = BLOCKED_SYSCALLS_X86_64.length
+  // 3. clone3 返回 ENOSYS，强制退回 clone 接受下方的命名空间标志位审查
+  program.push({ code: BPF_JMP_JEQ_K, jt: 'enosys', jf: 0, k: SYS_CLONE3_X86_64 })
 
-  for (let i = 0; i < totalDeny; i++) {
-    const remaining = totalDeny - 1 - i
-    const jumpToDeny = remaining + tailBeforeDeny
-    insns.push([BPF_JMP_JEQ_K, jumpToDeny, 0, BLOCKED_SYSCALLS_X86_64[i].nr])
+  // 4. clone(flags, ...) 参数位掩码过滤：仅拦截创建新 Namespace，正常线程与子进程放行
+  program.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 'after_clone', k: SYS_CLONE_X86_64 })
+  program.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARG0 })
+  program.push({ code: BPF_JMP_JSET_K, jt: 'eperm', jf: 'allow', k: CLONE_NEW_NS_MASK })
+  labels.set('after_clone', program.length)
+
+  // 5. 逐条比对高危黑名单（此时累加器 A 仍是 nr）
+  for (const sc of BLOCKED_SYSCALLS_X86_64) {
+    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 0, k: sc.nr })
   }
 
-  // 4. 可选参数级过滤：拦截 socket(AF_INET / AF_INET6)，放行 AF_UNIX
+  // 6. 可选参数级过滤：拦截 socket(AF_INET / AF_INET6)，放行 AF_UNIX
   if (blockInetSockets) {
-    insns.push([BPF_JMP_JEQ_K, 0, 3, SYS_SOCKET_X86_64]) // 非 socket() 直接跳 3 条到 ALLOW
-    insns.push([BPF_LD_W_ABS, 0, 0, OFFSET_ARG0])        // 读取 domain 参数
-    insns.push([BPF_JMP_JEQ_K, 2, 0, AF_INET])           // AF_INET -> 跳 2 条到 EPERM
-    insns.push([BPF_JMP_JEQ_K, 1, 0, AF_INET6])          // AF_INET6 -> 跳 1 条到 EPERM
+    program.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 'after_socket', k: SYS_SOCKET_X86_64 })
+    program.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARG0 })
+    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 0, k: AF_INET })
+    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 'allow', k: AF_INET6 })
+    labels.set('after_socket', program.length)
   }
 
-  // 5. 默认放行 / 命中黑名单返回 EPERM
-  insns.push([BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW])
-  insns.push([BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM])
+  // 7. 固定返回出口
+  labels.set('allow', program.length)
+  program.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW })
 
-  const buf = Buffer.alloc(insns.length * 8)
-  for (let i = 0; i < insns.length; i++) {
-    const [code, jt, jf, k] = insns[i]
+  labels.set('eperm', program.length)
+  program.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM })
+
+  labels.set('enosys', program.length)
+  program.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_ENOSYS })
+
+  labels.set('kill', program.length)
+  program.push({ code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS })
+
+  const resolveOffset = (currentIdx: number, target: number | LabelTarget): number => {
+    if (typeof target === 'number') return target
+    const dest = labels.get(target)
+    if (dest === undefined) {
+      throw new Error(`内部错误：未定义的 BPF 标签 ${target}`)
+    }
+    const delta = dest - (currentIdx + 1)
+    if (delta < 0 || delta > 255) {
+      throw new Error(`内部错误：BPF 跳转偏移超出 8 位范围 (${target}: ${delta})`)
+    }
+    return delta
+  }
+
+  const buf = Buffer.alloc(program.length * 8)
+  for (let i = 0; i < program.length; i++) {
+    const insn = program[i]
     const offset = i * 8
-    buf.writeUInt16LE(code, offset)
-    buf.writeUInt8(jt, offset + 2)
-    buf.writeUInt8(jf, offset + 3)
-    buf.writeUInt32LE(k >>> 0, offset + 4)
+    buf.writeUInt16LE(insn.code, offset)
+    buf.writeUInt8(resolveOffset(i, insn.jt), offset + 2)
+    buf.writeUInt8(resolveOffset(i, insn.jf), offset + 3)
+    buf.writeUInt32LE(insn.k >>> 0, offset + 4)
   }
 
   return buf

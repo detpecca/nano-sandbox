@@ -12,7 +12,6 @@
  * 3. 背压与帧上限：单帧上限 32MB、stdout 写入遵循 drain 背压、校验请求参数合法性。
  */
 
-import { createInterface } from 'node:readline'
 import { createSandbox } from './sandbox.ts'
 import type { Sandbox, SandboxOptions } from './sandbox.ts'
 
@@ -31,6 +30,32 @@ interface RpcRequest {
 const rawStdoutWrite = process.stdout.write.bind(process.stdout)
 let writeChain: Promise<void> = Promise.resolve()
 
+/** 安全等待 stdout drain，同时监听 error/close 防止宿主机意外断开时 writeChain 永久挂死 */
+function writeStdoutWithBackpressure(payload: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (!process.stdout.writable || process.stdout.destroyed) {
+      resolve()
+      return
+    }
+    if (rawStdoutWrite(payload)) {
+      resolve()
+      return
+    }
+    const cleanup = () => {
+      process.stdout.removeListener('drain', onDone)
+      process.stdout.removeListener('error', onDone)
+      process.stdout.removeListener('close', onDone)
+    }
+    const onDone = () => {
+      cleanup()
+      resolve()
+    }
+    process.stdout.once('drain', onDone)
+    process.stdout.once('error', onDone)
+    process.stdout.once('close', onDone)
+  })
+}
+
 /** 带背压等待（drain）和单帧上限保护的串行 JSON 帧发送 */
 function sendFrame(frame: Record<string, unknown>): Promise<void> {
   const payload = `${JSON.stringify(frame)}\n`
@@ -42,23 +67,11 @@ function sendFrame(frame: Record<string, unknown>): Promise<void> {
       error: `RPC 响应帧超过上限 (${MAX_RPC_LINE_BYTES} bytes)`,
       code: 'EMSGSIZE',
     })}\n`
-    writeChain = writeChain.then(
-      () =>
-        new Promise<void>((resolve) => {
-          if (rawStdoutWrite(fallback)) resolve()
-          else process.stdout.once('drain', resolve)
-        }),
-    )
+    writeChain = writeChain.then(() => writeStdoutWithBackpressure(fallback))
     return writeChain
   }
 
-  writeChain = writeChain.then(
-    () =>
-      new Promise<void>((resolve) => {
-        if (rawStdoutWrite(payload)) resolve()
-        else process.stdout.once('drain', resolve)
-      }),
-  )
+  writeChain = writeChain.then(() => writeStdoutWithBackpressure(payload))
   return writeChain
 }
 
@@ -260,13 +273,7 @@ async function handleRequest(req: RpcRequest): Promise<void> {
   }
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
-
-rl.on('line', (line) => {
-  if (Buffer.byteLength(line, 'utf-8') > MAX_RPC_LINE_BYTES) {
-    console.error(`[rpc-server] 拒绝超长请求帧 (> ${MAX_RPC_LINE_BYTES} bytes)`)
-    return
-  }
+function processRpcLine(line: string): void {
   const trimmed = line.trim()
   if (!trimmed) return
   let parsed: unknown
@@ -290,10 +297,71 @@ rl.on('line', (line) => {
   }
 
   void handleRequest(parsed as RpcRequest)
+}
+
+// 实时流式字节上限按行解码器（取代 node:readline，避免无换行符的恶意大流撑爆 V8 堆内存）
+let lineChunks: Buffer[] = []
+let lineBytes = 0
+let lineOverflowing = false
+
+process.stdin.on('data', (chunk: Buffer) => {
+  let offset = 0
+  while (offset < chunk.length) {
+    const nlIdx = chunk.indexOf(0x0a, offset)
+    if (nlIdx === -1) {
+      const slice = chunk.subarray(offset)
+      if (!lineOverflowing) {
+        if (lineBytes + slice.length > MAX_RPC_LINE_BYTES) {
+          lineOverflowing = true
+          lineChunks = []
+          lineBytes = 0
+          console.error(`[rpc-server] 实时拦截超长请求帧 (> ${MAX_RPC_LINE_BYTES} bytes)`)
+        } else {
+          lineChunks.push(slice)
+          lineBytes += slice.length
+        }
+      }
+      break
+    }
+
+    const slice = chunk.subarray(offset, nlIdx)
+    offset = nlIdx + 1
+
+    if (lineOverflowing) {
+      lineOverflowing = false
+      lineChunks = []
+      lineBytes = 0
+      continue
+    }
+
+    if (lineBytes + slice.length > MAX_RPC_LINE_BYTES) {
+      lineChunks = []
+      lineBytes = 0
+      console.error(`[rpc-server] 拒绝超长请求帧 (> ${MAX_RPC_LINE_BYTES} bytes)`)
+      continue
+    }
+
+    lineChunks.push(slice)
+    lineBytes += slice.length
+    const fullBuf = Buffer.concat(lineChunks, lineBytes)
+    lineChunks = []
+    lineBytes = 0
+    const text = fullBuf.toString('utf-8').replace(/\r$/, '')
+    processRpcLine(text)
+  }
 })
 
 // 优雅停机：宿主机断开 stdin 时先 abort 所有活跃任务、等待进程组清理完成后再 dispose 退出
-rl.on('close', async () => {
+let shutdownStarted = false
+const handleStdinClose = async () => {
+  if (shutdownStarted) return
+  shutdownStarted = true
+  if (!lineOverflowing && lineBytes > 0) {
+    const tail = Buffer.concat(lineChunks, lineBytes).toString('utf-8').replace(/\r$/, '')
+    lineChunks = []
+    lineBytes = 0
+    processRpcLine(tail)
+  }
   shuttingDown = true
   for (const ac of activeExecAborts.values()) {
     ac.abort()
@@ -308,4 +376,7 @@ rl.on('close', async () => {
   sandbox = undefined
   await writeChain
   process.exit(0)
-})
+}
+
+process.stdin.on('end', () => void handleStdinClose())
+process.stdin.on('close', () => void handleStdinClose())
