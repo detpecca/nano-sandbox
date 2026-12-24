@@ -46,6 +46,15 @@ FS_MAKE_SYM    = 1 << 12
 FS_REFER       = 1 << 13  # ABI v2 (Linux 5.19+)
 FS_TRUNCATE    = 1 << 14  # ABI v3 (Linux 6.2+)
 
+# Landlock 网络访问权限位掩码（ABI v4, Linux 6.7+）
+NET_BIND_TCP    = 1 << 0
+NET_CONNECT_TCP = 1 << 1
+
+# Landlock 跨进程作用域隔离掩码（ABI v6, Linux 6.12+）
+# 彻底阻断向沙箱外宿主机父进程发信号（kill ppid）以及连接宿主机抽象 Unix Socket！
+SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0
+SCOPE_SIGNAL               = 1 << 1
+
 FS_ALL_V1 = (1 << 13) - 1
 FS_DIR_RO = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
 FS_FILE_RO = FS_EXECUTE | FS_READ_FILE
@@ -90,21 +99,34 @@ def probe_landlock_abi() -> int:
     return int(abi)
 
 
-def apply_landlock(ro_paths: list[str], rw_paths: list[str]) -> None:
+def apply_landlock(ro_paths: list[str], rw_paths: list[str], block_tcp: bool = False) -> None:
     abi = probe_landlock_abi()
     if abi < 1:
         err = ctypes.get_errno()
         raise OSError(err, f"内核不支持 Landlock: {os.strerror(err)}")
 
-    # 根据内核 ABI 版本决定管控哪些权限位
+    # 根据内核 ABI 版本决定管控哪些权限位与作用域隔离
     handled_fs = FS_ALL_V1
     if abi >= 2:
         handled_fs |= FS_REFER
     if abi >= 3:
         handled_fs |= FS_TRUNCATE
 
-    # 1. 创建规则集: struct landlock_ruleset_attr { __u64 handled_access_fs; }
-    ruleset_attr = ctypes.create_string_buffer(struct.pack("<Q", handled_fs), 8)
+    handled_net = (NET_BIND_TCP | NET_CONNECT_TCP) if (block_tcp and abi >= 4) else 0
+    scoped = (SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL) if abi >= 6 else 0
+
+    # 1. 创建规则集:
+    #    - ABI v1-v3: struct { __u64 handled_access_fs; } (8 字节)
+    #    - ABI v4-v5: struct { __u64 handled_access_fs; __u64 handled_access_net; } (16 字节)
+    #    - ABI v6+  : struct { __u64 handled_access_fs; __u64 handled_access_net; __u64 scoped; } (24 字节)
+    if abi >= 6:
+        packed_attr = struct.pack("<QQQ", handled_fs, handled_net, scoped)
+    elif abi >= 4 and handled_net:
+        packed_attr = struct.pack("<QQ", handled_fs, handled_net)
+    else:
+        packed_attr = struct.pack("<Q", handled_fs)
+
+    ruleset_attr = ctypes.create_string_buffer(packed_attr, len(packed_attr))
     ruleset_fd = libc.syscall(
         SYS_LANDLOCK_CREATE_RULESET,
         ruleset_attr,
@@ -181,6 +203,7 @@ def main() -> None:
     rw_paths: list[str] = []
     chdir: str | None = None
     seccomp_bpf_path: str | None = None
+    block_tcp = False
     cmd: list[str] = []
 
     i = 0
@@ -197,6 +220,9 @@ def main() -> None:
         elif args[i] == "--seccomp-bpf" and i + 1 < len(args):
             seccomp_bpf_path = args[i + 1]
             i += 2
+        elif args[i] == "--no-net":
+            block_tcp = True
+            i += 1
         elif args[i] == "--":
             cmd = args[i + 1 :]
             break
@@ -219,7 +245,7 @@ def main() -> None:
             sys.exit(125)
 
     try:
-        apply_landlock(ro_paths, rw_paths)
+        apply_landlock(ro_paths, rw_paths, block_tcp=block_tcp)
         if chdir:
             os.chdir(chdir)
         if seccomp_bytes is not None:

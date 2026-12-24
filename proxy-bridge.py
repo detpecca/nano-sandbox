@@ -108,8 +108,12 @@ def main() -> None:
     # 若子进程死于信号（rc < 0），向自身还原同一终止信号，确保外层精准收到真实 signal（而非 247 畸形退出码）
     if rc < 0:
         sig = -rc
+        # POSIX 禁止对 SIGKILL(9)/SIGSTOP(19) 调用 sigaction，必须单独包裹，绝不可跳过后续 os.kill！
         try:
             signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass
+        try:
             os.kill(os.getpid(), sig)
         except OSError:
             pass

@@ -2,6 +2,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readlinkSync,
   realpathSync,
   statSync,
@@ -76,6 +77,11 @@ export interface SandboxPolicy {
    * 返回校验通过后的真实物理路径；越界或违背策略时直接抛错。
    */
   assertPathAccess(targetPath: string, mode: AccessMode): string
+  /**
+   * 计算位于工作区内的路径相对 workspaceDir 的安全相对路径（兼容大小写不敏感挂载盘，
+   * 避免 /mnt/d/MyRepo vs /mnt/d/myrepo/a.ts 被 path.relative 误算为 ../myrepo/a.ts）
+   */
+  relativeToWorkspace(safeAbsPath: string): string
 }
 
 const FORBIDDEN_SYSTEM_PREFIXES = [
@@ -106,30 +112,67 @@ export function isGitRelativePath(relPath: string): boolean {
   return segments.some((seg) => seg.toLowerCase() === '.git')
 }
 
-/** 纯只读探测目录是否位于大小写不敏感文件系统（如 WSL /mnt/d NTFS 或 macOS APFS） */
-function detectCaseInsensitiveDir(dirPath: string): boolean {
+/** 翻转字符串中英文字母大小写 */
+function flipAsciiCase(s: string): string {
+  return s.replace(/[a-zA-Z]/g, (c) =>
+    c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+  )
+}
+
+/**
+ * 纯只读探测目录是否位于大小写不敏感文件系统（如 WSL /mnt/d NTFS 或 macOS APFS）：
+ * 1) 仅在同一挂载设备 (stat.dev 相同) 内查找含英文字母的目录段翻转探测，绝不跨挂载点翻转 /mnt/<drive> 盘符；
+ * 2) 若当前目录名均为中文/数字，则探测其子条目中首个含英文字母的名称；
+ * 3) 若均无英文字母（如空的 /mnt/d/我的项目），回落到 WSL DrvFS 前缀判断。
+ */
+export function detectCaseInsensitiveDir(dirPath: string): boolean {
   try {
     const origStat = statSync(dirPath)
     const parts = dirPath.split('/')
+
+    // 1) 同挂载设备内自底向上寻找含字母段
     for (let i = parts.length - 1; i >= 1; i--) {
+      const parentPath = parts.slice(0, i).join('/') || '/'
+      let parentStat
+      try {
+        parentStat = statSync(parentPath)
+      } catch {
+        break
+      }
+      // 一旦跨越挂载点（如从 /mnt/d 进入 ext4 的 /mnt），立刻停止向上！
+      if (parentStat.dev !== origStat.dev) {
+        break
+      }
       const seg = parts[i]
       if (/[a-zA-Z]/.test(seg)) {
-        const flipped = seg.replace(/[a-zA-Z]/g, (c) =>
-          c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
-        )
         const testParts = [...parts]
-        testParts[i] = flipped
+        testParts[i] = flipAsciiCase(seg)
         const testPath = testParts.join('/')
         try {
           const flippedStat = statSync(testPath)
-          if (flippedStat.dev === origStat.dev && flippedStat.ino === origStat.ino) {
-            return true
-          }
-          return false
+          return flippedStat.dev === origStat.dev && flippedStat.ino === origStat.ino
         } catch {
           return false
         }
       }
+    }
+
+    // 2) 目录自身路径均为中文/数字时，尝试用目录内首个含英文字母的子条目探测
+    try {
+      for (const entry of readdirSync(dirPath)) {
+        if (!/[a-zA-Z]/.test(entry)) continue
+        const origChild = join(dirPath, entry)
+        const flippedChild = join(dirPath, flipAsciiCase(entry))
+        const c1 = lstatSync(origChild)
+        try {
+          const c2 = lstatSync(flippedChild)
+          return c1.dev === c2.dev && c1.ino === c2.ino
+        } catch {
+          return false
+        }
+      }
+    } catch {
+      // 忽略目录不可读
     }
   } catch {
     // 回落到 WSL DrvFS 前缀判断
@@ -300,6 +343,22 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     return realTarget
   }
 
+  function relativeToWorkspace(safeAbsPath: string): string {
+    if (!isCaseInsensitive) {
+      return relative(workspaceDir, safeAbsPath)
+    }
+    const cleanBase = workspaceDir.endsWith('/') && workspaceDir !== '/'
+      ? workspaceDir.slice(0, -1)
+      : workspaceDir
+    const baseLower = cleanBase.toLowerCase()
+    const targetLower = safeAbsPath.toLowerCase()
+    if (targetLower === baseLower) return ''
+    if (targetLower.startsWith(`${baseLower}/`)) {
+      return safeAbsPath.slice(cleanBase.length + 1)
+    }
+    return relative(workspaceDir, safeAbsPath)
+  }
+
   return Object.freeze({
     workspaceDir,
     isCaseInsensitive,
@@ -318,5 +377,6 @@ export function createPolicy(input: PolicyInput = {}): SandboxPolicy {
     seccomp,
     extraEnv,
     assertPathAccess,
+    relativeToWorkspace,
   })
 }

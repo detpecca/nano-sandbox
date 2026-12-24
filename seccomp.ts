@@ -24,10 +24,16 @@ const SECCOMP_RET_ALLOW = 0x7fff0000        // 放行
 
 const SYS_SOCKET_X86_64 = 41
 const SYS_CLONE_X86_64 = 56
+const SYS_SETPGID_X86_64 = 109
+const SYS_SETSID_X86_64 = 112
 const SYS_CLONE3_X86_64 = 435
 
+const AF_UNIX = 1
 const AF_INET = 2
 const AF_INET6 = 10
+const AF_NETLINK = 16
+const AF_PACKET = 17
+const AF_VSOCK = 40
 
 // Linux 全部 8 种 Namespace 创建标志位掩码（CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWTIME）
 const CLONE_NEW_NS_MASK = 0x7e020080
@@ -86,10 +92,22 @@ export const BLOCKED_SYSCALLS_X86_64: readonly BlockedSyscall[] = [
 
 export interface SeccompBuildOptions {
   /**
-   * 是否按参数拦截 IPv4/IPv6 网络套接字（socket(AF_INET/AF_INET6) -> EPERM），
-   * 同时放行 AF_UNIX 本地套接字。用于 Landlock 降级模式在无 Network Namespace 时实现内核级断网。
+   * 是否按参数拦截 IPv4/IPv6 网络套接字（socket(AF_INET/AF_INET6) -> EPERM）。
+   * 用于 Landlock 降级模式在无 Network Namespace 时实现内核级断网。
    */
   blockInetSockets?: boolean
+  /**
+   * 是否按参数拦截 socket(AF_UNIX) -> EPERM（不拦截进程内 socketpair）：
+   * 用于 Landlock + network: false 纯断网模式，彻底封堵直连宿主机 /run/user/<uid>/bus (systemd D-Bus)
+   * 或 /var/run/docker.sock / SSH Agent 的逃逸通道！
+   */
+  blockUnixSockets?: boolean
+  /**
+   * 是否拦截 setsid(112) 与 setpgid(109) -> EPERM：
+   * 用于既无 PID Namespace 又无 Cgroups v2 的降级模式（landlock + rlimit），
+   * 防止后台孙进程脱离进程组逃逸 killProcessGroup 造成孤儿进程泄漏。
+   */
+  blockProcessGroupEscape?: boolean
 }
 
 type LabelTarget = 'allow' | 'eperm' | 'enosys' | 'kill' | 'after_clone' | 'after_socket'
@@ -123,6 +141,8 @@ export function buildSeccompBpf(options: SeccompBuildOptions = {}): Buffer {
   }
 
   const blockInetSockets = options.blockInetSockets ?? false
+  const blockUnixSockets = options.blockUnixSockets ?? false
+  const blockProcessGroupEscape = options.blockProcessGroupEscape ?? false
   const program: SymbolicInsn[] = []
   const labels = new Map<LabelTarget, number>()
 
@@ -148,14 +168,34 @@ export function buildSeccompBpf(options: SeccompBuildOptions = {}): Buffer {
     program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 0, k: sc.nr })
   }
 
-  // 6. 可选参数级过滤：拦截 socket(AF_INET / AF_INET6)，放行 AF_UNIX
-  if (blockInetSockets) {
-    program.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 'after_socket', k: SYS_SOCKET_X86_64 })
-    program.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARG0 })
-    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 0, k: AF_INET })
-    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 'allow', k: AF_INET6 })
-    labels.set('after_socket', program.length)
+  // 5.5 无 PID Namespace 且无 Cgroups v2 时封禁 setsid/setpgid，防止孤儿进程脱离进程组
+  if (blockProcessGroupEscape) {
+    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 0, k: SYS_SETSID_X86_64 })
+    program.push({ code: BPF_JMP_JEQ_K, jt: 'eperm', jf: 0, k: SYS_SETPGID_X86_64 })
   }
+
+  // 6. socket(domain, ...) 协议族参数过滤：
+  //    - 始终拦截高危特殊协议族 AF_NETLINK / AF_PACKET / AF_VSOCK
+  //    - 按需拦截 AF_INET / AF_INET6 (Landlock 断网) 与 AF_UNIX (防连接宿主机 D-Bus / docker.sock)
+  const blockedDomains: number[] = [AF_NETLINK, AF_PACKET, AF_VSOCK]
+  if (blockInetSockets) {
+    blockedDomains.push(AF_INET, AF_INET6)
+  }
+  if (blockUnixSockets) {
+    blockedDomains.push(AF_UNIX)
+  }
+  program.push({ code: BPF_JMP_JEQ_K, jt: 0, jf: 'after_socket', k: SYS_SOCKET_X86_64 })
+  program.push({ code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFFSET_ARG0 })
+  for (let i = 0; i < blockedDomains.length; i++) {
+    const isLast = i === blockedDomains.length - 1
+    program.push({
+      code: BPF_JMP_JEQ_K,
+      jt: 'eperm',
+      jf: isLast ? 'allow' : 0,
+      k: blockedDomains[i],
+    })
+  }
+  labels.set('after_socket', program.length)
 
   // 7. 固定返回出口
   labels.set('allow', program.length)

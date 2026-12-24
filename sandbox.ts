@@ -11,10 +11,11 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
 } from 'node:fs'
-import { dirname, relative, resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   createOverlayWorkspace,
@@ -130,6 +131,48 @@ const PROXY_BRIDGE = resolve(CURRENT_DIR, 'proxy-bridge.py')
 const SANDBOX_PROXY_SOCK = '/run/nano-proxy/proxy.sock'
 const SANDBOX_PROXY_BRIDGE = '/run/nano-proxy/bridge.py'
 const SANDBOX_NODE_MOUNT = '/opt/node'
+
+/** 穷举 `.git` 全部 2^3 = 8 种 ASCII 大小写变体，彻底封死 WSL DrvFS 大小写 VFS dentry 绕过只读挂载点 */
+const GIT_CASE_VARIANTS = [
+  '.git',
+  '.giT',
+  '.gIt',
+  '.gIT',
+  '.Git',
+  '.GiT',
+  '.GIt',
+  '.GIT',
+] as const
+
+/** 非 Overlay 且工作区初始无 .git 时的临时只读占位挂载点引用计数（防并发 exec 互删，退出后自动清理零残留） */
+const ephemeralGitPlaceholders = new Map<string, number>()
+
+function acquireEphemeralGitPlaceholder(workspaceDir: string): () => void {
+  const gitPath = resolve(workspaceDir, '.git')
+  const count = ephemeralGitPlaceholders.get(workspaceDir) ?? 0
+  if (count === 0) {
+    mkdirSync(gitPath)
+  }
+  ephemeralGitPlaceholders.set(workspaceDir, count + 1)
+
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const cur = (ephemeralGitPlaceholders.get(workspaceDir) ?? 1) - 1
+    if (cur <= 0) {
+      ephemeralGitPlaceholders.delete(workspaceDir)
+      try {
+        // 仅删除空占位目录，绝不递归删除以免误伤宿主机外部新建的真实 .git
+        rmdirSync(gitPath)
+      } catch {
+        // 忽略（已被删除或非空）
+      }
+    } else {
+      ephemeralGitPlaceholders.set(workspaceDir, cur)
+    }
+  }
+}
 
 export type ExternalNodeMount =
   | { kind: 'dir'; rootDir: string }
@@ -474,34 +517,61 @@ function buildBwrapInvocation(
     bwrapArgs.push(policy.readOnly ? '--ro-bind' : '--bind', policy.workspaceDir, '/workspace')
   }
 
-  // 嵌套只读挂载锁死 .git（先用 lstatSync 校验禁止软链！彻底堵死 .git -> ../tmp 越界挂载逃逸）
+  // 嵌套只读挂载锁死 .git（先用 lstatSync 校验禁止软链！彻底堵死 .git -> ../tmp 越界挂载、WSL .GIT 绕过及无 .git 时偷建 hooks）
+  let cleanupGitGuard = () => {}
   if (!policy.readOnly && policy.protectGit) {
-    const gitCandidates = new Set<string>(['.git'])
+    let existingGitPath: string | undefined
+    let existingGitName: string | undefined
+
     if (policy.isCaseInsensitive) {
       try {
         for (const entry of readdirSync(policy.workspaceDir)) {
-          if (entry.toLowerCase() === '.git') gitCandidates.add(entry)
+          if (entry.toLowerCase() === '.git') {
+            existingGitName = entry
+            existingGitPath = resolve(policy.workspaceDir, entry)
+            break
+          }
         }
       } catch {
         // 忽略
       }
-    }
-    for (const gitEntryName of gitCandidates) {
-      const gitPath = resolve(policy.workspaceDir, gitEntryName)
-      let st: ReturnType<typeof lstatSync> | undefined
+    } else {
+      const candidate = resolve(policy.workspaceDir, '.git')
       try {
-        st = lstatSync(gitPath)
+        lstatSync(candidate)
+        existingGitName = '.git'
+        existingGitPath = candidate
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
-        throw err
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       }
+    }
+
+    if (existingGitPath && existingGitName) {
+      const st = lstatSync(existingGitPath)
       if (st.isSymbolicLink()) {
         throw new Error(
-          `安全拦截 [bwrap]：检测到工作区内的 "${gitEntryName}" 为符号链接，在 protectGit: true 下拒绝越界只读挂载`,
+          `安全拦截 [bwrap]：检测到工作区内的 "${existingGitName}" 为符号链接，在 protectGit: true 下拒绝越界只读挂载`,
         )
       }
       if (st.isDirectory() || st.isFile()) {
-        bwrapArgs.push('--ro-bind', gitPath, `/workspace/${gitEntryName}`)
+        // 在大小写不敏感挂载盘（WSL DrvFS）上将全部 8 种 .git 大小写变体一并只读挂载，杜绝 VFS dentry 绕过！
+        const mountTargets = policy.isCaseInsensitive ? GIT_CASE_VARIANTS : [existingGitName]
+        for (const variant of mountTargets) {
+          bwrapArgs.push('--ro-bind', existingGitPath, `/workspace/${variant}`)
+        }
+      }
+    } else if (!overlay) {
+      // 非 Overlay 且工作区初始无 .git：用临时只读空目录占死 /workspace/.git（退出后自动 rmdir 零残留），
+      // 防止 exec 偷建 .git/hooks 或植入 .git 软链锁死沙箱！
+      const emptyGuardDir = mkdtempSync('/tmp/nano-git-guard-')
+      const releasePlaceholder = acquireEphemeralGitPlaceholder(policy.workspaceDir)
+      cleanupGitGuard = () => {
+        releasePlaceholder()
+        rmSync(emptyGuardDir, { recursive: true, force: true })
+      }
+      const mountTargets = policy.isCaseInsensitive ? GIT_CASE_VARIANTS : ['.git']
+      for (const variant of mountTargets) {
+        bwrapArgs.push('--ro-bind', emptyGuardDir, `/workspace/${variant}`)
       }
     }
   }
@@ -566,7 +636,10 @@ function buildBwrapInvocation(
     tmpDir: '/tmp',
     extraPathDir,
     seccompFd,
-    cleanup: cleanupSeccomp,
+    cleanup: () => {
+      cleanupSeccomp()
+      cleanupGitGuard()
+    },
   }
 }
 
@@ -578,6 +651,7 @@ function buildLandlockInvocation(
   args: string[],
   policy: SandboxPolicy,
   applySeccomp: boolean,
+  quotaBackend: QuotaBackend,
   warnOnGit = true,
   proxySocketPath?: string,
 ): Invocation {
@@ -645,12 +719,22 @@ function buildLandlockInvocation(
     extraPathDir = dirname(externalNode.binPath)
   }
 
+  // 断网模式下开启 Landlock ABI v4+ TCP 拦截（与 Seccomp 形成纵深双保险）
+  if (policy.network === false) {
+    llArgs.push('--no-net')
+  }
+
   // Landlock 降级模式叠加 Seccomp-BPF：
-  // 1) 封禁 ptrace/bpf/io_uring/mount/unshare 等 24 个高危系统调用
-  // 2) 当 network === false 时，按参数拦截 socket(AF_INET/AF_INET6)，补齐无 Network Namespace 的断网短板！
+  // 1) 封禁高危系统调用、clone 命名空间、新挂载 API、x32 ABI 及 AF_NETLINK/AF_PACKET/AF_VSOCK
+  // 2) network === false 时同时封禁 AF_INET/AF_INET6 与 AF_UNIX（堵死直连宿主机 systemd D-Bus / docker.sock！）
+  // 3) 无 Cgroups v2 (rlimit) 时封禁 setsid/setpgid，防止后台孙进程脱离进程组泄漏孤儿进程！
   let cleanupSeccomp = () => {}
   if (applySeccomp) {
-    const bpf = writeTempSeccompFile({ blockInetSockets: policy.network === false })
+    const bpf = writeTempSeccompFile({
+      blockInetSockets: policy.network === false,
+      blockUnixSockets: policy.network === false,
+      blockProcessGroupEscape: quotaBackend === 'rlimit',
+    })
     llArgs.push('--seccomp-bpf', bpf.filePath)
     cleanupSeccomp = bpf.cleanup
   }
@@ -796,7 +880,7 @@ function runStartupProbe(
   const rawInv =
     backend === 'bwrap'
       ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin, applySeccomp, undefined, overlay)
-      : buildLandlockInvocation('/usr/bin/true', [], policy, applySeccomp, false)
+      : buildLandlockInvocation('/usr/bin/true', [], policy, applySeccomp, quotaBackend, false)
   const inv = wrapWithResourceLimits(rawInv, policy, quotaBackend)
 
   try {
@@ -975,6 +1059,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           args,
           policy,
           seccompApplied,
+          quotaBackend,
           true,
           runningProxy?.socketPath,
         )
@@ -1016,12 +1101,14 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
       let aborted = false
       let settled = false
       let forceSettleTimer: ReturnType<typeof setTimeout> | undefined
+      let exitDrainTimer: ReturnType<typeof setTimeout> | undefined
 
       const finish = (result: ExecResult) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         if (forceSettleTimer) clearTimeout(forceSettleTimer)
+        if (exitDrainTimer) clearTimeout(exitDrainTimer)
         abortSignal?.removeEventListener('abort', onAbort)
         activeInvocation.cleanup()
         if (runningProxy) {
@@ -1176,7 +1263,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
         stderrCollector.push(chunk)
       })
 
-      child.on('close', (code, signal) => {
+      const settleFromExit = (code: number | null, signal: NodeJS.Signals | null) => {
         const out = stdoutCollector.finish()
         const err = stderrCollector.finish()
 
@@ -1246,6 +1333,26 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
           timedOut: false,
           aborted: false,
         })
+      }
+
+      // 关键修复 (#5)：主命令已退出但仍有后台孙进程占着 stdout/stderr 管道不放时，
+      // 最多等待 150ms 读完缓冲输出后立刻清理进程组并按主命令真实退出码结算，绝不拖死成 timeout！
+      child.on('exit', (code, signal) => {
+        if (settled || exitDrainTimer) return
+        exitDrainTimer = setTimeout(() => {
+          if (settled) return
+          if (child.pid) {
+            killProcessGroup(child.pid, activeInvocation.cgroupUnit, runtimeDir)
+          }
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+          settleFromExit(code, signal)
+        }, 150)
+        exitDrainTimer.unref()
+      })
+
+      child.on('close', (code, signal) => {
+        settleFromExit(code, signal)
       })
     })
   }
@@ -1253,7 +1360,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function readFileBuffer(targetPath: string): Buffer {
     const safePath = policy.assertPathAccess(targetPath, 'read')
     if (overlay) {
-      return overlay.readOverlayBuffer(relative(policy.workspaceDir, safePath), policy.maxReadFileBytes)
+      return overlay.readOverlayBuffer(policy.relativeToWorkspace(safePath), policy.maxReadFileBytes)
     }
     return readRegularFileSafe(safePath, policy.maxReadFileBytes)
   }
@@ -1265,7 +1372,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function access(targetPath: string, mode: 'read' | 'write' = 'read'): void {
     const safePath = policy.assertPathAccess(targetPath, mode)
     if (overlay) {
-      overlay.accessOverlay(relative(policy.workspaceDir, safePath), mode)
+      overlay.accessOverlay(policy.relativeToWorkspace(safePath), mode)
       return
     }
     const flags = mode === 'write' ? fsConstants.R_OK | fsConstants.W_OK : fsConstants.R_OK
@@ -1275,7 +1382,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function mkdir(targetPath: string): void {
     const safePath = policy.assertPathAccess(targetPath, 'write')
     if (overlay) {
-      overlay.mkdirOverlay(relative(policy.workspaceDir, safePath))
+      overlay.mkdirOverlay(policy.relativeToWorkspace(safePath))
       return
     }
     mkdirSync(safePath, { recursive: true })
@@ -1284,7 +1391,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function writeFile(targetPath: string, content: string): void {
     const safePath = policy.assertPathAccess(targetPath, 'write')
     if (overlay) {
-      overlay.writeOverlayFile(relative(policy.workspaceDir, safePath), content)
+      overlay.writeOverlayFile(policy.relativeToWorkspace(safePath), content)
       return
     }
     mkdirSync(dirname(safePath), { recursive: true })
@@ -1294,7 +1401,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
   function editFile(targetPath: string, oldText: string, newText: string): void {
     const safePath = policy.assertPathAccess(targetPath, 'write')
     if (overlay) {
-      overlay.editOverlayFile(relative(policy.workspaceDir, safePath), oldText, newText)
+      overlay.editOverlayFile(policy.relativeToWorkspace(safePath), oldText, newText)
       return
     }
     const current = readRegularFileSafe(safePath, policy.maxReadFileBytes).toString('utf-8')

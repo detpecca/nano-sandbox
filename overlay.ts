@@ -61,7 +61,7 @@ function isWhiteout(filePath: string): boolean {
   }
 }
 
-/** 检查 upperDir 中的目录是否带有 Linux OverlayFS opaque 扩展属性（遮蔽同名 lower 目录） */
+/** 检查 upperDir 中的目录是否带有 Linux OverlayFS opaque 扩展属性（遮蔽同名 lower 目录）；运行异常时 Fail-Closed 抛错 */
 function isOpaqueDir(absDir: string): boolean {
   if (process.platform !== 'linux') return false
   try {
@@ -76,12 +76,17 @@ function isOpaqueDir(absDir: string): boolean {
       'import os,sys\np=sys.argv[1]\nfor k in ("user.overlay.opaque","trusted.overlay.opaque"):\n try:\n  if os.getxattr(p,k)==b"y": sys.exit(0)\n except OSError:\n  pass\nsys.exit(1)',
       absDir,
     ],
-    { stdio: 'ignore' },
+    { encoding: 'utf-8' },
   )
-  return res.status === 0
+  if (res.error) {
+    throw new Error(`OverlayFS opaque xattr 探测失败（Fail-Closed）: ${res.error.message}`)
+  }
+  if (res.status === 0) return true
+  if (res.status === 1) return false
+  throw new Error(`OverlayFS opaque xattr 探测异常退出 (code=${res.status}): ${res.stderr?.trim() || 'unknown'}`)
 }
 
-/** 一次性扫描 upperDir 下全部带有 opaque 扩展属性的目录相对路径（避免 diff 时逐目录重复 spawn） */
+/** 一次性扫描 upperDir 下全部带有 opaque 扩展属性的目录相对路径（避免 diff 时逐目录重复 spawn，异常时 Fail-Closed） */
 function scanOpaqueDirs(upperDir: string): Set<string> {
   const result = new Set<string>()
   if (process.platform !== 'linux') return result
@@ -105,7 +110,12 @@ for cur,dirs,_ in os.walk(root):
     ],
     { encoding: 'utf-8' },
   )
-  if (res.status === 0 && res.stdout) {
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `OverlayFS opaque 目录扫描失败（Fail-Closed）: ${res.error?.message || res.stderr?.trim() || `exit=${res.status}`}`,
+    )
+  }
+  if (res.stdout) {
     for (const line of res.stdout.split('\n')) {
       const trimmed = line.trim()
       if (trimmed) result.add(trimmed)
@@ -114,18 +124,23 @@ for cur,dirs,_ in os.walk(root):
   return result
 }
 
-/** 给新建的 upper 目录打上 user.overlay.opaque="y" 属性，防止揭掉 whiteout 后 lower 旧文件复活 */
+/** 给新建的 upper 目录打上 user.overlay.opaque="y" 属性，防止揭掉 whiteout 后 lower 旧文件复活（异常时 Fail-Closed） */
 function markOpaqueDir(absDir: string): void {
   if (process.platform !== 'linux') return
-  spawnSync(
+  const res = spawnSync(
     'python3',
     [
       '-c',
-      'import os,sys\ntry:\n os.setxattr(sys.argv[1],"user.overlay.opaque",b"y")\nexcept OSError:\n pass',
+      'import os,sys\nos.setxattr(sys.argv[1],"user.overlay.opaque",b"y")',
       absDir,
     ],
-    { stdio: 'ignore' },
+    { encoding: 'utf-8' },
   )
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `OverlayFS 设置 user.overlay.opaque 失败（Fail-Closed）: ${res.error?.message || res.stderr?.trim() || `exit=${res.status}`}`,
+    )
+  }
 }
 
 /**
@@ -222,8 +237,9 @@ function normalizeSafeRelPath(relPath: string): string {
 }
 
 /**
- * 将 OverlayFS 内的软链目标解析为工作区内安全的相对路径；
- * 若软链指向工作区外（如 ~/.ssh/id_rsa、/etc/passwd、../../outside），立即抛安全拦截错误！
+ * 将 OverlayFS 内的软链目标解析为工作区内安全的规范化相对路径；
+ * 无论绝对路径（如 /workspace/a/../../../../etc/passwd）还是相对路径，
+ * 一律先经 posix.normalize 彻底消解全部 `..` 后再做工作区边界判定，绝不漏放越界软链！
  */
 function resolveSymlinkTargetInsideWorkspace(
   currentParentRel: string,
@@ -231,30 +247,40 @@ function resolveSymlinkTargetInsideWorkspace(
   lowerDir: string,
   mode: string,
 ): string {
+  const rawPosix = linkTarget.replace(/\\/g, '/')
   let candidateRel: string
-  if (linkTarget.startsWith('/')) {
-    // 沙箱内工作区挂载点为 /workspace，同时也兼容宿主机 lowerDir 绝对路径指向内部
-    if (linkTarget === '/workspace' || linkTarget.startsWith('/workspace/')) {
-      candidateRel = linkTarget.slice('/workspace'.length).replace(/^\/+/, '')
-    } else if (linkTarget === lowerDir || linkTarget.startsWith(`${lowerDir}/`)) {
-      candidateRel = linkTarget.slice(lowerDir.length).replace(/^\/+/, '')
+
+  if (rawPosix.startsWith('/')) {
+    // 关键安全修复：必须先对绝对路径执行 posix.normalize 彻底折叠所有 `..`！
+    // 例如 '/workspace/a/../../../../../../../etc/passwd' -> '/etc/passwd'
+    const normAbs = posix.normalize(rawPosix)
+    const normLower = posix.normalize(lowerDir.replace(/\\/g, '/')).replace(/\/+$/, '')
+
+    if (normAbs === '/workspace') {
+      candidateRel = ''
+    } else if (normAbs.startsWith('/workspace/')) {
+      candidateRel = normAbs.slice('/workspace/'.length)
+    } else if (normAbs === normLower) {
+      candidateRel = ''
+    } else if (normAbs.startsWith(`${normLower}/`)) {
+      candidateRel = normAbs.slice(normLower.length + 1)
     } else {
       throw new Error(
         `安全拦截 [${mode}]：检测到指向工作区外的绝对软链接 (${currentParentRel || '.'} -> ${linkTarget})`,
       )
     }
   } else {
-    candidateRel = posix.normalize(
-      currentParentRel ? `${currentParentRel}/${linkTarget}` : linkTarget,
-    )
+    candidateRel = currentParentRel ? `${currentParentRel}/${rawPosix}` : rawPosix
   }
 
-  if (candidateRel === '..' || candidateRel.startsWith('../') || candidateRel.startsWith('/')) {
+  // 统一再次做 posix.normalize 兜底校验，确保结果中绝不含 `..` 或绝对根前缀
+  const normalized = posix.normalize(candidateRel)
+  if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
     throw new Error(
-      `安全拦截 [${mode}]：检测到越出工作区边界的相对软链接 (${currentParentRel || '.'} -> ${linkTarget})`,
+      `安全拦截 [${mode}]：检测到越出工作区边界的软链接 (${currentParentRel || '.'} -> ${linkTarget})`,
     )
   }
-  return candidateRel === '.' ? '' : candidateRel
+  return normalized === '.' ? '' : normalized
 }
 
 /**
@@ -323,6 +349,14 @@ export function createOverlayWorkspace(
   lowerDir: string,
   options: OverlayOptions = {},
 ): OverlayWorkspace {
+  // Fail-Closed 启动探针：Linux 下 OverlayFS opaque 属性读写强依赖 python3，不可用时立刻明确报错
+  if (process.platform === 'linux') {
+    const pyCheck = spawnSync('python3', ['-c', 'import os'], { stdio: 'ignore' })
+    if (pyCheck.error || pyCheck.status !== 0) {
+      throw new Error('OverlayFS 初始化失败（Fail-Closed）：缺少 python3 以安全读写 user.overlay.opaque 扩展属性')
+    }
+  }
+
   const protectGit = options.protectGit ?? true
   const rootDir = mkdtempSync('/tmp/nano-overlay-')
   const upperDir = join(rootDir, 'upper')
@@ -405,15 +439,24 @@ export function createOverlayWorkspace(
             const target = readlinkSync(uPath)
             const resolvedTarget = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, mode)
             const rest = segments.slice(i + 1).join('/')
-            currentRel = rest ? (resolvedTarget ? `${resolvedTarget}/${rest}` : rest) : resolvedTarget
+            currentRel = normalizeSafeRelPath(
+              rest ? (resolvedTarget ? `${resolvedTarget}/${rest}` : rest) : resolvedTarget,
+            )
             symlinkDepth++
             restarted = true
             break
           }
 
           if (uStat.isDirectory()) {
-            if (isOpaqueDir(uPath)) {
-              blockedByOpaque = true
+            // 仅当 lowerDir 同位置也存在目录且尚未被上层 opaque 截断时，才检查 opaque xattr（省去 95%+ 无意义 spawn）
+            if (!blockedByOpaque) {
+              try {
+                if (lstatSync(lPath).isDirectory() && isOpaqueDir(uPath)) {
+                  blockedByOpaque = true
+                }
+              } catch {
+                // lower 无同名目录，opaque 无影响
+              }
             }
             if (isLast) {
               if (mode === 'write' && protectGit && isGitRelativePath(accRel)) {
@@ -451,7 +494,9 @@ export function createOverlayWorkspace(
               const target = readlinkSync(lPath)
               const resolvedTarget = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, mode)
               const rest = segments.slice(i + 1).join('/')
-              currentRel = rest ? (resolvedTarget ? `${resolvedTarget}/${rest}` : rest) : resolvedTarget
+              currentRel = normalizeSafeRelPath(
+                rest ? (resolvedTarget ? `${resolvedTarget}/${rest}` : rest) : resolvedTarget,
+              )
               symlinkDepth++
               restarted = true
               break
@@ -531,12 +576,16 @@ export function createOverlayWorkspace(
   function diffInternal(): {
     changes: OverlayDiff
     opaqueDirs: Set<string>
+    deletedDirs: string[]
+    addedDirs: string[]
   } {
     ensureActive()
     const opaqueDirs = scanOpaqueDirs(upperDir)
     const addedSet = new Set<string>()
     const modifiedSet = new Set<string>()
     const deletedSet = new Set<string>()
+    const deletedDirSet = new Set<string>()
+    const addedDirSet = new Set<string>()
     const upperPresentFiles = new Set<string>()
 
     const walkUpper = (relPrefix: string, insideOpaque: boolean) => {
@@ -569,6 +618,8 @@ export function createOverlayWorkspace(
           }
           if (lSt) {
             if (lSt.isDirectory()) {
+              // 记录被整个删除的目录本身，确保 commit() 彻底移除整个目录树而不残留空壳！
+              deletedDirSet.add(rel)
               const lowerFiles: string[] = []
               collectRelativeFiles(lowerDir, rel, lowerFiles)
               if (lowerFiles.length === 0) {
@@ -584,6 +635,15 @@ export function createOverlayWorkspace(
         }
 
         if (uSt.isDirectory()) {
+          let lIsDir = false
+          try {
+            lIsDir = lstatSync(lPath).isDirectory()
+          } catch {
+            lIsDir = false
+          }
+          if (!lIsDir || insideOpaque) {
+            addedDirSet.add(rel)
+          }
           const dirOpaque = insideOpaque || opaqueDirs.has(rel)
           walkUpper(rel, dirOpaque)
           continue
@@ -598,9 +658,7 @@ export function createOverlayWorkspace(
           lExists = false
         }
 
-        if (lExists && !insideOpaque) {
-          modifiedSet.add(rel)
-        } else if (lExists && insideOpaque) {
+        if (lExists) {
           modifiedSet.add(rel)
         } else {
           addedSet.add(rel)
@@ -630,7 +688,9 @@ export function createOverlayWorkspace(
     const added = [...addedSet].sort()
     const modified = [...modifiedSet].sort()
     const deleted = [...deletedSet].sort()
-    return { changes: { added, modified, deleted }, opaqueDirs }
+    const deletedDirs = [...deletedDirSet].sort()
+    const addedDirs = [...addedDirSet].sort()
+    return { changes: { added, modified, deleted }, opaqueDirs, deletedDirs, addedDirs }
   }
 
   function diff(): OverlayDiff {
@@ -669,12 +729,12 @@ export function createOverlayWorkspace(
 
   function commit(): OverlayDiff {
     ensureActive()
-    const { changes, opaqueDirs } = diffInternal()
+    const { changes, opaqueDirs, deletedDirs, addedDirs } = diffInternal()
     const allChanged = [...changes.added, ...changes.modified, ...changes.deleted]
 
     // ===== 阶段 1：全量事务前安全审查（全部通过才动手修改宿主机 lowerDir）=====
     if (protectGit) {
-      for (const rel of [...allChanged, ...opaqueDirs]) {
+      for (const rel of [...allChanged, ...opaqueDirs, ...deletedDirs, ...addedDirs]) {
         if (isGitRelativePath(rel)) {
           throw new Error(
             `安全拦截 [commit]：.git 目录受只读保护，拒绝提交对 "${rel}" 的改动`,
@@ -683,6 +743,9 @@ export function createOverlayWorkspace(
       }
     }
 
+    // 记录校验后的软链落盘目标（将沙箱内 /workspace/... 绝对软链自动转写为工作区内等价相对软链！）
+    const safeSymlinkTargets = new Map<string, string>()
+
     for (const rel of [...changes.added, ...changes.modified]) {
       const src = join(upperDir, rel)
       const st = lstatSync(src)
@@ -690,9 +753,16 @@ export function createOverlayWorkspace(
         const target = readlinkSync(src)
         const parentRel = posix.dirname(rel) === '.' ? '' : posix.dirname(rel)
         // 禁止将指向工作区外的软链接提交进宿主机原项目
-        const resolved = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, 'commit')
-        if (protectGit && isGitRelativePath(resolved)) {
+        const resolvedRel = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, 'commit')
+        if (protectGit && isGitRelativePath(resolvedRel)) {
           throw new Error(`安全拦截 [commit]：禁止提交指向受保护 .git 的符号链接 (${rel} -> ${target})`)
+        }
+        // 若为指向 /workspace/... 或 lowerDir/... 的绝对软链，转换为等价相对软链落盘，避免宿主机断链指向根分区 /workspace
+        if (target.replace(/\\/g, '/').startsWith('/')) {
+          const relLink = posix.relative(parentRel || '.', resolvedRel || '.') || '.'
+          safeSymlinkTargets.set(rel, relLink)
+        } else {
+          safeSymlinkTargets.set(rel, target)
         }
       } else if (!st.isFile()) {
         throw new Error(`安全拦截 [commit]：拒绝提交非普通文件 (${rel})`)
@@ -700,27 +770,25 @@ export function createOverlayWorkspace(
       assertLowerAncestorsNotSymlinks(rel)
     }
 
-    for (const rel of changes.deleted) {
+    for (const rel of [...changes.deleted, ...deletedDirs, ...addedDirs]) {
       assertLowerAncestorsNotSymlinks(rel)
     }
 
     // ===== 阶段 2：安全落盘至 lowerDir =====
-    // 2.1 先处理删除项（包含被 opaque 目录遮蔽的旧文件及目录删除）
-    const sortedDeletes = [...changes.deleted].sort((a, b) => b.length - a.length)
-    for (const rel of sortedDeletes) {
+    // 2.1 先处理删除项（包含被 whiteout 删除的整棵目录树 deletedDirs 及 opaque 遮蔽的旧文件）
+    const allDeletes = [...new Set([...changes.deleted, ...deletedDirs])].sort((a, b) => b.length - a.length)
+    for (const rel of allDeletes) {
       const dst = join(lowerDir, rel)
       rmSync(dst, { recursive: true, force: true })
     }
 
-    // 若整个 opaque 目录在 upper 下被彻底重建为空，清理 lower 中遗留的空子目录
+    // 若整个 opaque 目录在 upper 下被彻底重建，清理 lower 中遗留的空子目录
     for (const opDir of [...opaqueDirs].sort((a, b) => b.length - a.length)) {
       const lDir = join(lowerDir, opDir)
       try {
         if (lstatSync(lDir).isDirectory()) {
-          // 清理仅存于 lower 但 upper 已不存在的子目录
           const pruneEmpty = (relSub: string) => {
             const lSub = join(lowerDir, relSub)
-            const uSub = join(upperDir, relSub)
             let entries: string[]
             try {
               entries = readdirSync(lSub)
@@ -749,7 +817,27 @@ export function createOverlayWorkspace(
       }
     }
 
-    // 2.2 同步新增与修改项（严禁跟随 lowerDir 既有软链！先删除冲突文件/软链/目录，再用 O_NOFOLLOW 写入）
+    // 2.2 同步沙箱内新建的目录（含空目录，以及原文件被删除改建成同名目录的类型替换）
+    for (const dirRel of addedDirs) {
+      const dst = join(lowerDir, dirRel)
+      try {
+        const dstStat = lstatSync(dst)
+        if (!dstStat.isDirectory()) {
+          rmSync(dst, { recursive: true, force: true })
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      }
+      mkdirSync(dst, { recursive: true })
+      try {
+        const uDirMode = lstatSync(join(upperDir, dirRel)).mode & 0o7777
+        if (uDirMode) chmodSync(dst, uDirMode)
+      } catch {
+        // 忽略不支持 chmod 的文件系统（如 DrvFS）
+      }
+    }
+
+    // 2.3 同步新增与修改项（严禁跟随 lowerDir 既有软链！先删除冲突文件/软链/目录，再用 O_NOFOLLOW 写入并同步权限位）
     for (const rel of [...changes.added, ...changes.modified]) {
       const src = join(upperDir, rel)
       const dst = join(lowerDir, rel)
@@ -787,10 +875,17 @@ export function createOverlayWorkspace(
       const srcStat = lstatSync(src)
       if (srcStat.isSymbolicLink()) {
         rmSync(dst, { force: true })
-        symlinkSync(readlinkSync(src), dst)
+        symlinkSync(safeSymlinkTargets.get(rel) ?? readlinkSync(src), dst)
       } else {
         const data = readRegularFileSafe(src)
         writeRegularFileSafe(dst, data)
+        // 保留沙箱内文件的可执行权限位（如 chmod 755 脚本）
+        try {
+          const modeBits = srcStat.mode & 0o7777
+          if (modeBits) chmodSync(dst, modeBits)
+        } catch {
+          // 忽略 DrvFS 等不支持 chmod 的挂载盘
+        }
       }
     }
 

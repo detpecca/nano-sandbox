@@ -2,6 +2,24 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.5.1] - 2026-12-22
+
+### Security (Round-2 Red-Team Regression Fixes — 7 Issues Resolved)
+- **封堵 OverlayFS `/workspace/a/../../..` 绝对软链逃逸 (#1 Critical)**：`overlay.ts` 的 `resolveSymlinkTargetInsideWorkspace()` 在截取 `/workspace/` 或 `lowerDir/` 前先执行 `posix.normalize()` 折叠所有 `..`；且 `commit()` 落盘沙箱内合法 `/workspace/...` 绝对软链时自动转写为工作区内等价相对软链。
+- **Landlock 补齐 `AF_UNIX`/高危协议族与 ABI v6 作用域隔离 (#2 High)**：
+  - `seccomp.ts` 默认拦截 `AF_NETLINK`/`AF_PACKET`/`AF_VSOCK`，并在 `landlock + network: false` 断网模式下额外拦截 `socket(AF_UNIX)`（堵死直连宿主机 `/run/user/<uid>/bus` D-Bus 与 `docker.sock` 逃逸，不影响进程内 `socketpair`）；
+  - `landlock-exec.py` 在 Linux 6.12+ (Landlock ABI v6+) 自动启用 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL`（内核态阻断向宿主机父进程发信号与连抽象套接字），并在 ABI v4+ 断网模式叠加 `--no-net` TCP 规则。
+- **彻底焊死非 Overlay 无 `.git` 场景与 WSL DrvFS `.GIT` 大小写绕过 (#3 High)**：
+  - `sandbox.ts` 在大小写不敏感挂载盘（WSL DrvFS）上对 `.git` 全部 $2^3 = 8$ 种大小写变体一并只读挂载，彻底消除 VFS dentry 绕过；
+  - 非 Overlay 且工作区初始无 `.git` 时，挂载临时只读空目录占死 `/workspace/.git` 并在退出后由引用计数自动 `rmdir` 清理零残留，彻底堵死偷建 `.git/hooks` 与 `ln -s` 自锁。
+- **修复 WSL 纯中文/数字目录大小写误判与 Overlay 相对路径 (#4 High)**：`policy.ts` 的 `detectCaseInsensitiveDir()` 仅在同一 `stat.dev` 挂载设备内探测、并支持目录子项探测与 `/mnt/<drive>` 兜底；新增 `policy.relativeToWorkspace()` 供 `sandbox.ts` 向 `overlay.ts` 安全传参。
+
+### Fixed
+- **修复 `rlimit` + `landlock` 下未重定向 stdio 的 `setsid` 后台进程拖死快速命令与孤儿泄漏 (#5)**：`sandbox.ts` 监听 `child.on('exit')` 并在 150ms 缓冲后回收占用管道的后台进程；同时在 `landlock + rlimit` 模式下由 Seccomp 封禁 `setsid`/`setpgid` 彻底阻止脱离进程组。
+- **修复 OverlayFS `commit()` 权限位、空目录树清理、xattr Fail-Closed 与低版本 bwrap 测试兼容 (#6)**：`commit()` 保留文件可执行位（`chmodSync`）、删除非空目录时彻底移除整棵目录树不留空壳、同步新建空目录；`opaque` xattr 探测改为按需调用 + 异常 Fail-Closed；`security.test.ts` 动态探测 `bwrap --overlay-src` 能力并用 `after()` 杜绝残留临时目录。
+- **修复 `proxy-bridge.py` 吞掉 `SIGKILL` 信号 (#7)**：单独包裹 `signal.signal(sig, SIG_DFL)` 防止 `EINVAL` 跳过后续 `os.kill(os.getpid(), sig)`。
+- `security.test.ts` 扩充至 **11 个套件 / 17 项对抗回归测试**，Windows (WSL RPC + Pi 1.11.0) 与 Linux 双端全绿通过。
+
 ## [1.5.0] - 2026-12-22
 
 ### Security (Critical & High Audit Fixes — 18 Issues Resolved)
