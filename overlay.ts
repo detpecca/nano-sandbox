@@ -226,9 +226,10 @@ export function writeRegularFileSafe(absPath: string, content: string | Buffer):
   }
 }
 
-/** 规范化相对路径为 POSIX 格式并禁止逃逸 */
+/** 规范化相对路径为 POSIX 格式并禁止逃逸（Linux 下保留文件名中合法的反斜杠字符） */
 function normalizeSafeRelPath(relPath: string): string {
-  const normalized = posix.normalize(relPath.replace(/\\/g, '/'))
+  const input = process.platform === 'win32' ? relPath.replace(/\\/g, '/') : relPath
+  const normalized = posix.normalize(input)
   if (normalized === '.' || normalized === '') return ''
   if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
     throw new Error(`安全拦截 [overlay]：相对路径越出工作区 (${relPath})`)
@@ -236,25 +237,19 @@ function normalizeSafeRelPath(relPath: string): string {
   return normalized
 }
 
-/**
- * 将 OverlayFS 内的软链目标解析为工作区内安全的规范化相对路径；
- * 无论绝对路径（如 /workspace/a/../../../../etc/passwd）还是相对路径，
- * 一律先经 posix.normalize 彻底消解全部 `..` 后再做工作区边界判定，绝不漏放越界软链！
- */
-function resolveSymlinkTargetInsideWorkspace(
+function resolvePosixSymlinkCandidate(
   currentParentRel: string,
-  linkTarget: string,
+  rawTarget: string,
   lowerDir: string,
   mode: string,
+  originalTarget: string,
 ): string {
-  const rawPosix = linkTarget.replace(/\\/g, '/')
   let candidateRel: string
 
-  if (rawPosix.startsWith('/')) {
-    // 关键安全修复：必须先对绝对路径执行 posix.normalize 彻底折叠所有 `..`！
-    // 例如 '/workspace/a/../../../../../../../etc/passwd' -> '/etc/passwd'
-    const normAbs = posix.normalize(rawPosix)
-    const normLower = posix.normalize(lowerDir.replace(/\\/g, '/')).replace(/\/+$/, '')
+  if (rawTarget.startsWith('/')) {
+    // 先对绝对路径执行 posix.normalize 彻底折叠所有 `..`
+    const normAbs = posix.normalize(rawTarget)
+    const normLower = posix.normalize(lowerDir).replace(/\/+$/, '')
 
     if (normAbs === '/workspace') {
       candidateRel = ''
@@ -266,21 +261,58 @@ function resolveSymlinkTargetInsideWorkspace(
       candidateRel = normAbs.slice(normLower.length + 1)
     } else {
       throw new Error(
-        `安全拦截 [${mode}]：检测到指向工作区外的绝对软链接 (${currentParentRel || '.'} -> ${linkTarget})`,
+        `安全拦截 [${mode}]：检测到指向工作区外的绝对软链接 (${currentParentRel || '.'} -> ${originalTarget})`,
       )
     }
   } else {
-    candidateRel = currentParentRel ? `${currentParentRel}/${rawPosix}` : rawPosix
+    candidateRel = currentParentRel ? `${currentParentRel}/${rawTarget}` : rawTarget
   }
 
-  // 统一再次做 posix.normalize 兜底校验，确保结果中绝不含 `..` 或绝对根前缀
   const normalized = posix.normalize(candidateRel)
   if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
     throw new Error(
-      `安全拦截 [${mode}]：检测到越出工作区边界的软链接 (${currentParentRel || '.'} -> ${linkTarget})`,
+      `安全拦截 [${mode}]：检测到越出工作区边界的软链接 (${currentParentRel || '.'} -> ${originalTarget})`,
     )
   }
   return normalized === '.' ? '' : normalized
+}
+
+/**
+ * 将 OverlayFS 内的软链目标解析为工作区内安全的规范化相对路径：
+ * 1) 主校验严格按 Linux VFS 语义（仅 `/` 为分隔符，`\` 为普通文件名字符），防止 `'a\\b\\c\\d/../../secret'` 伪装多层目录绕过；
+ * 2) 若含 `\`，额外按 Windows 分隔符语义复核一次，防止落盘至 WSL NTFS 后在宿主侧越界或指向 .git。
+ */
+function resolveSymlinkTargetInsideWorkspace(
+  currentParentRel: string,
+  linkTarget: string,
+  lowerDir: string,
+  mode: string,
+  protectGit: boolean,
+): string {
+  const posixResolved = resolvePosixSymlinkCandidate(
+    currentParentRel,
+    linkTarget,
+    lowerDir,
+    mode,
+    linkTarget,
+  )
+
+  if (linkTarget.includes('\\')) {
+    const winResolved = resolvePosixSymlinkCandidate(
+      currentParentRel.replace(/\\/g, '/'),
+      linkTarget.replace(/\\/g, '/'),
+      lowerDir.replace(/\\/g, '/'),
+      mode,
+      linkTarget,
+    )
+    if (mode !== 'read' && protectGit && isGitRelativePath(winResolved)) {
+      throw new Error(
+        `安全拦截 [${mode}]：禁止指向受保护 .git 的反斜杠符号链接 (${currentParentRel || '.'} -> ${linkTarget})`,
+      )
+    }
+  }
+
+  return posixResolved
 }
 
 /**
@@ -437,7 +469,7 @@ export function createOverlayWorkspace(
 
           if (uStat.isSymbolicLink()) {
             const target = readlinkSync(uPath)
-            const resolvedTarget = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, mode)
+            const resolvedTarget = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, mode, protectGit)
             const rest = segments.slice(i + 1).join('/')
             currentRel = normalizeSafeRelPath(
               rest ? (resolvedTarget ? `${resolvedTarget}/${rest}` : rest) : resolvedTarget,
@@ -492,7 +524,7 @@ export function createOverlayWorkspace(
           if (lStat) {
             if (lStat.isSymbolicLink()) {
               const target = readlinkSync(lPath)
-              const resolvedTarget = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, mode)
+              const resolvedTarget = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, mode, protectGit)
               const rest = segments.slice(i + 1).join('/')
               currentRel = normalizeSafeRelPath(
                 rest ? (resolvedTarget ? `${resolvedTarget}/${rest}` : rest) : resolvedTarget,
@@ -650,15 +682,25 @@ export function createOverlayWorkspace(
         }
 
         upperPresentFiles.add(rel)
-        let lExists = false
+        let lSt: ReturnType<typeof lstatSync> | undefined
         try {
-          lstatSync(lPath)
-          lExists = true
+          lSt = lstatSync(lPath)
         } catch {
-          lExists = false
+          lSt = undefined
         }
 
-        if (lExists) {
+        if (lSt && lSt.isDirectory()) {
+          // lowerDir 原为目录，沙箱内被删并替换为同名文件/软链：如实上报原目录下全部被删子文件！
+          deletedDirSet.add(rel)
+          const lowerFiles: string[] = []
+          collectRelativeFiles(lowerDir, rel, lowerFiles)
+          for (const lf of lowerFiles) {
+            if (!upperPresentFiles.has(lf)) {
+              deletedSet.add(lf)
+            }
+          }
+          addedSet.add(rel)
+        } else if (lSt) {
           modifiedSet.add(rel)
         } else {
           addedSet.add(rel)
@@ -753,17 +795,13 @@ export function createOverlayWorkspace(
         const target = readlinkSync(src)
         const parentRel = posix.dirname(rel) === '.' ? '' : posix.dirname(rel)
         // 禁止将指向工作区外的软链接提交进宿主机原项目
-        const resolvedRel = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, 'commit')
+        const resolvedRel = resolveSymlinkTargetInsideWorkspace(parentRel, target, lowerDir, 'commit', protectGit)
         if (protectGit && isGitRelativePath(resolvedRel)) {
           throw new Error(`安全拦截 [commit]：禁止提交指向受保护 .git 的符号链接 (${rel} -> ${target})`)
         }
-        // 若为指向 /workspace/... 或 lowerDir/... 的绝对软链，转换为等价相对软链落盘，避免宿主机断链指向根分区 /workspace
-        if (target.replace(/\\/g, '/').startsWith('/')) {
-          const relLink = posix.relative(parentRel || '.', resolvedRel || '.') || '.'
-          safeSymlinkTargets.set(rel, relLink)
-        } else {
-          safeSymlinkTargets.set(rel, target)
-        }
+        // 统一按校验通过后的 resolvedRel 计算等价相对软链落盘，彻底杜绝校验值与落盘值语义不一致
+        const relLink = posix.relative(parentRel || '.', resolvedRel || '.') || '.'
+        safeSymlinkTargets.set(rel, relLink)
       } else if (!st.isFile()) {
         throw new Error(`安全拦截 [commit]：拒绝提交非普通文件 (${rel})`)
       }
@@ -947,6 +985,18 @@ export function createOverlayWorkspace(
     if (!resolved.finalRel) {
       throw new Error('安全拦截 [write]：禁止将文件写入工作区根目录本身')
     }
+    // 继承 lowerDir/upperDir 原文件的权限位（避免 editFile 首次 copy-up 抹除既有可执行脚本的 +x 权限）
+    let inheritedMode: number | undefined
+    if (resolved.source !== 'missing' && resolved.physicalPath) {
+      try {
+        const prevStat = lstatSync(resolved.physicalPath)
+        if (prevStat.isFile()) {
+          inheritedMode = prevStat.mode & 0o7777
+        }
+      } catch {
+        // 忽略
+      }
+    }
     const parentRel = posix.dirname(resolved.finalRel)
     if (parentRel && parentRel !== '.') {
       ensureUpperParentDirs(parentRel)
@@ -956,6 +1006,13 @@ export function createOverlayWorkspace(
       unlinkSync(uPath)
     }
     writeRegularFileSafe(uPath, content)
+    if (inheritedMode !== undefined) {
+      try {
+        chmodSync(uPath, inheritedMode)
+      } catch {
+        // 忽略不支持 chmod 的文件系统
+      }
+    }
   }
 
   function editOverlayFile(relPath: string, oldText: string, newText: string): void {

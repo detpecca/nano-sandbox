@@ -2,6 +2,15 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.5.2] - 2026-12-22
+
+### Security & Fixes (Round-3 Red-Team Regression Closure — 5 Issues Resolved)
+- **封堵反斜杠目录名软链逃逸 (#1 High)**：`overlay.ts` 的 `resolveSymlinkTargetInsideWorkspace()` 主校验严格遵循 Linux VFS 语义（仅 `/` 为目录分隔符，`\` 为普通文件名字符），并在含 `\` 时额外复核 Windows 语义防落盘 NTFS 越界；`commit()` 统一写入规范化相对路径，彻底消除校验值与落盘值语义漂移；`normalizeSafeRelPath()` 仅在 `win32` 下转换反斜杠。
+- **修复 `AF_NETLINK` 误伤 `bwrap` 下 Node.js `os.networkInterfaces()` (#2)**：`seccomp.ts` 全局拦截 `[AF_PACKET, AF_VSOCK]`，将 `AF_NETLINK` 移入 `blockInetSockets`（仅无 Network Namespace 的 `landlock` 断网模式拦截），恢复 `bwrap` 下 Vite/Vitest/Jest/Next.js/Go 的网卡枚举能力。
+- **修复并发 `exec()` 下的 `.git` 临时占位竞争与启动探针副作用 (#3)**：`sandbox.ts` 优先检查 `ephemeralGitPlaceholders` 引用计数，杜绝并发 `exec` 将临时占位误判为真实 `.git` 导致 `sandbox_failed`；优雅处理外部 `EEXIST` 与宿主机只读目录 `EACCES/EROFS`；`runStartupProbe` 传入 `isProbe = true` 避免初始化时在宿主机惊动监听器。
+- **修复 OverlayFS 目录改文件 `diff()` 漏报与 `editFile()` 抹除 `+x` 权限 (#4)**：`diffInternal()` 检测 `lowerDir` 原为目录被替换为同名文件时，将原目录下全部子文件如实计入 `deleted`；`writeOverlayFile()` 继承原文件 `mode` 权限位，确保 `editFile()` 修改既有 `0755` 脚本并 `commit()` 后可执行位不丢失。
+- **解耦并自适应 Landlock 测试用例 (#5)**：`security.test.ts` 通过 `landlock-exec.py --probe` 预检内核 Landlock LSM 支持度并优雅跳过不支持环境，同时将 `proxy-bridge.py` `SIGKILL` 测试拆为独立用例；三轮全量测试扩充至 **11 套件 / 18 项对抗测试**，Windows 与 Linux 双端全绿通过。
+
 ## [1.5.1] - 2026-12-22
 
 ### Security (Round-2 Red-Team Regression Fixes — 7 Issues Resolved)

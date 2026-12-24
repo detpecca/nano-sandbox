@@ -175,11 +175,12 @@ export function buildSeccompBpf(options: SeccompBuildOptions = {}): Buffer {
   }
 
   // 6. socket(domain, ...) 协议族参数过滤：
-  //    - 始终拦截高危特殊协议族 AF_NETLINK / AF_PACKET / AF_VSOCK
-  //    - 按需拦截 AF_INET / AF_INET6 (Landlock 断网) 与 AF_UNIX (防连接宿主机 D-Bus / docker.sock)
-  const blockedDomains: number[] = [AF_NETLINK, AF_PACKET, AF_VSOCK]
+  //    - 始终拦截高危逃逸协议族 AF_PACKET (L2 原始包) / AF_VSOCK (虚拟机宿主机通道)
+  //    - 仅在无 Network Namespace 的断网模式 (blockInetSockets) 下拦截 AF_INET / AF_INET6 / AF_NETLINK，
+  //      保证 bwrap 独立 netns 下 Node.js os.networkInterfaces() / getifaddrs() 正常工作
+  const blockedDomains: number[] = [AF_PACKET, AF_VSOCK]
   if (blockInetSockets) {
-    blockedDomains.push(AF_INET, AF_INET6)
+    blockedDomains.push(AF_INET, AF_INET6, AF_NETLINK)
   }
   if (blockUnixSockets) {
     blockedDomains.push(AF_UNIX)

@@ -147,30 +147,42 @@ const GIT_CASE_VARIANTS = [
 /** 非 Overlay 且工作区初始无 .git 时的临时只读占位挂载点引用计数（防并发 exec 互删，退出后自动清理零残留） */
 const ephemeralGitPlaceholders = new Map<string, number>()
 
-function acquireEphemeralGitPlaceholder(workspaceDir: string): () => void {
+function acquireEphemeralGitPlaceholder(
+  workspaceDir: string,
+): { kind: 'acquired'; release: () => void } | { kind: 'existing' } | { kind: 'readonly_host' } {
   const gitPath = resolve(workspaceDir, '.git')
   const count = ephemeralGitPlaceholders.get(workspaceDir) ?? 0
   if (count === 0) {
-    mkdirSync(gitPath)
+    try {
+      mkdirSync(gitPath)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'EEXIST') return { kind: 'existing' }
+      if (code === 'EACCES' || code === 'EROFS' || code === 'EPERM') return { kind: 'readonly_host' }
+      throw err
+    }
   }
   ephemeralGitPlaceholders.set(workspaceDir, count + 1)
 
   let released = false
-  return () => {
-    if (released) return
-    released = true
-    const cur = (ephemeralGitPlaceholders.get(workspaceDir) ?? 1) - 1
-    if (cur <= 0) {
-      ephemeralGitPlaceholders.delete(workspaceDir)
-      try {
-        // 仅删除空占位目录，绝不递归删除以免误伤宿主机外部新建的真实 .git
-        rmdirSync(gitPath)
-      } catch {
-        // 忽略（已被删除或非空）
+  return {
+    kind: 'acquired',
+    release: () => {
+      if (released) return
+      released = true
+      const cur = (ephemeralGitPlaceholders.get(workspaceDir) ?? 1) - 1
+      if (cur <= 0) {
+        ephemeralGitPlaceholders.delete(workspaceDir)
+        try {
+          // 仅删除空占位目录，绝不递归删除以免误伤宿主机外部新建的真实 .git
+          rmdirSync(gitPath)
+        } catch {
+          // 忽略（已被删除或非空）
+        }
+      } else {
+        ephemeralGitPlaceholders.set(workspaceDir, cur)
       }
-    } else {
-      ephemeralGitPlaceholders.set(workspaceDir, cur)
-    }
+    },
   }
 }
 
@@ -481,6 +493,7 @@ function buildBwrapInvocation(
   applySeccomp: boolean,
   proxySocketPath?: string,
   overlay?: OverlayWorkspace,
+  isProbe = false,
 ): Invocation {
   const bwrapArgs: string[] = [
     '--ro-bind', '/usr', '/usr',
@@ -520,58 +533,74 @@ function buildBwrapInvocation(
   // 嵌套只读挂载锁死 .git（先用 lstatSync 校验禁止软链！彻底堵死 .git -> ../tmp 越界挂载、WSL .GIT 绕过及无 .git 时偷建 hooks）
   let cleanupGitGuard = () => {}
   if (!policy.readOnly && policy.protectGit) {
-    let existingGitPath: string | undefined
-    let existingGitName: string | undefined
-
-    if (policy.isCaseInsensitive) {
-      try {
-        for (const entry of readdirSync(policy.workspaceDir)) {
-          if (entry.toLowerCase() === '.git') {
-            existingGitName = entry
-            existingGitPath = resolve(policy.workspaceDir, entry)
-            break
-          }
+    const mountPlaceholder = (): boolean => {
+      const acquired = acquireEphemeralGitPlaceholder(policy.workspaceDir)
+      if (acquired.kind === 'acquired') {
+        const emptyGuardDir = mkdtempSync('/tmp/nano-git-guard-')
+        cleanupGitGuard = () => {
+          acquired.release()
+          rmSync(emptyGuardDir, { recursive: true, force: true })
         }
-      } catch {
-        // 忽略
+        const mountTargets = policy.isCaseInsensitive ? GIT_CASE_VARIANTS : ['.git']
+        for (const variant of mountTargets) {
+          bwrapArgs.push('--ro-bind', emptyGuardDir, `/workspace/${variant}`)
+        }
+        return true
       }
-    } else {
-      const candidate = resolve(policy.workspaceDir, '.git')
-      try {
-        lstatSync(candidate)
-        existingGitName = '.git'
-        existingGitPath = candidate
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
-      }
+      // readonly_host 表示宿主目录本身不可写，无需占位；existing 返回 false 回落按真实 .git 挂载
+      return acquired.kind === 'readonly_host'
     }
 
-    if (existingGitPath && existingGitName) {
-      const st = lstatSync(existingGitPath)
-      if (st.isSymbolicLink()) {
-        throw new Error(
-          `安全拦截 [bwrap]：检测到工作区内的 "${existingGitName}" 为符号链接，在 protectGit: true 下拒绝越界只读挂载`,
-        )
+    // 关键修复：先判断当前是否已有并发 exec 持有临时 .git 占位，防止把并发临时占位误认成真实 .git 漏增引用计数导致竞争失败！
+    const hasActivePlaceholder = !overlay && (ephemeralGitPlaceholders.get(policy.workspaceDir) ?? 0) > 0
+    if (hasActivePlaceholder) {
+      if (!isProbe) {
+        mountPlaceholder()
       }
-      if (st.isDirectory() || st.isFile()) {
-        // 在大小写不敏感挂载盘（WSL DrvFS）上将全部 8 种 .git 大小写变体一并只读挂载，杜绝 VFS dentry 绕过！
-        const mountTargets = policy.isCaseInsensitive ? GIT_CASE_VARIANTS : [existingGitName]
-        for (const variant of mountTargets) {
-          bwrapArgs.push('--ro-bind', existingGitPath, `/workspace/${variant}`)
+    } else {
+      let existingGitPath: string | undefined
+      let existingGitName: string | undefined
+
+      if (policy.isCaseInsensitive) {
+        try {
+          for (const entry of readdirSync(policy.workspaceDir)) {
+            if (entry.toLowerCase() === '.git') {
+              existingGitName = entry
+              existingGitPath = resolve(policy.workspaceDir, entry)
+              break
+            }
+          }
+        } catch {
+          // 忽略
+        }
+      } else {
+        const candidate = resolve(policy.workspaceDir, '.git')
+        try {
+          lstatSync(candidate)
+          existingGitName = '.git'
+          existingGitPath = candidate
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
         }
       }
-    } else if (!overlay) {
-      // 非 Overlay 且工作区初始无 .git：用临时只读空目录占死 /workspace/.git（退出后自动 rmdir 零残留），
-      // 防止 exec 偷建 .git/hooks 或植入 .git 软链锁死沙箱！
-      const emptyGuardDir = mkdtempSync('/tmp/nano-git-guard-')
-      const releasePlaceholder = acquireEphemeralGitPlaceholder(policy.workspaceDir)
-      cleanupGitGuard = () => {
-        releasePlaceholder()
-        rmSync(emptyGuardDir, { recursive: true, force: true })
-      }
-      const mountTargets = policy.isCaseInsensitive ? GIT_CASE_VARIANTS : ['.git']
-      for (const variant of mountTargets) {
-        bwrapArgs.push('--ro-bind', emptyGuardDir, `/workspace/${variant}`)
+
+      if (existingGitPath && existingGitName) {
+        const st = lstatSync(existingGitPath)
+        if (st.isSymbolicLink()) {
+          throw new Error(
+            `安全拦截 [bwrap]：检测到工作区内的 "${existingGitName}" 为符号链接，在 protectGit: true 下拒绝越界只读挂载`,
+          )
+        }
+        if (st.isDirectory() || st.isFile()) {
+          // 在大小写不敏感挂载盘（WSL DrvFS）上将全部 8 种 .git 大小写变体一并只读挂载，杜绝 VFS dentry 绕过！
+          const mountTargets = policy.isCaseInsensitive ? GIT_CASE_VARIANTS : [existingGitName]
+          for (const variant of mountTargets) {
+            bwrapArgs.push('--ro-bind', existingGitPath, `/workspace/${variant}`)
+          }
+        }
+      } else if (!overlay && !isProbe) {
+        // 非 Overlay、非启动探针且工作区初始无 .git：挂临时只读空目录占死 /workspace/.git（退出后引用计数归零自动 rmdir 零残留）
+        mountPlaceholder()
       }
     }
   }
@@ -879,7 +908,7 @@ function runStartupProbe(
 
   const rawInv =
     backend === 'bwrap'
-      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin, applySeccomp, undefined, overlay)
+      ? buildBwrapInvocation('/usr/bin/true', [], policy, bwrapBin, applySeccomp, undefined, overlay, true)
       : buildLandlockInvocation('/usr/bin/true', [], policy, applySeccomp, quotaBackend, false)
   const inv = wrapWithResourceLimits(rawInv, policy, quotaBackend)
 
