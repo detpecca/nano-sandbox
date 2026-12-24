@@ -37,7 +37,7 @@ export interface PolicyInput {
   maxOutputBytes?: number
   /** 限制沙箱最多可用的 CPU 核心数（默认 1 核，通过 taskset 亲和性绑定） */
   maxCpuCores?: number
-  /** 限制单进程虚拟内存上限（默认 512MB，通过 prlimit --as 强制限制） */
+  /** 限制内存上限（默认 512MB：Cgroups v2 下限制整组物理内存 MemoryMax；rlimit 降级下通过 prlimit --data 限制堆与私有可写匿名内存） */
   memoryLimitBytes?: number
   /** 限制单文件最大写入字节数（默认 32MB，通过 prlimit --fsize 防止写爆磁盘） */
   maxFileSizeBytes?: number

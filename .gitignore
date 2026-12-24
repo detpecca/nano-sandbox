@@ -5,3 +5,6 @@ workspace/
 node_modules/
 *.log
 .DS_Store
+
+# 本地个人技术手记（不推送远程仓库）
+secret.md
