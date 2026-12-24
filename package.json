@@ -1,6 +1,6 @@
 {
   "name": "@detpecca/nano-sandbox",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Minimal zero-dependency Linux/WSL2 sandbox for AI Agents and Pi Coding Agent (bwrap, Landlock, Cgroups v2, Seccomp-BPF, OverlayFS, UDS proxy)",
   "type": "module",
   "license": "MIT",
@@ -39,6 +39,7 @@
     "demo.ts",
     "security.test.ts",
     "README.md",
+    "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE"
   ],

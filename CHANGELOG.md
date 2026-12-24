@@ -2,6 +2,12 @@
 
 All notable changes to `nano-sandbox` will be documented in this file.
 
+## [1.5.3] - 2026-12-24
+
+### Docs
+- 新增双语文档体系：主 `README.md` 升级为面向全球用户的英文快速上手指南，同时保留完整中文说明书 `README.zh-CN.md`，并在两份页面顶部提供 GitHub/npm 均可用的语言切换导航。
+- 修正 `policy.ts` 中过时的 `RLIMIT_AS` 注释为实际生效的 `RLIMIT_DATA`。
+
 ## [1.5.2] - 2026-12-22
 
 ### Security & Fixes (Round-3 Red-Team Regression Closure — 5 Issues Resolved)
